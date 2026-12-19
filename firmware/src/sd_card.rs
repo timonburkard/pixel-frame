@@ -7,13 +7,9 @@ use embassy_stm32::time::Hertz;
 use embassy_stm32::{Peri, peripherals};
 use embassy_time::block_for;
 use embedded_hal::delay::DelayNs;
-use embedded_hal::spi::{
-    Error as SpiErrorTrait, ErrorKind, ErrorType, Operation, SpiDevice,
-};
+use embedded_hal::spi::{Error as SpiErrorTrait, ErrorKind, ErrorType, Operation, SpiDevice};
 use embedded_sdmmc::{
-    LfnBuffer, Mode as SdMode, SdCard, ShortFileName, TimeSource, Timestamp, VolumeIdx,
-    VolumeManager,
-    sdcard::spi::AcquireOpts,
+    LfnBuffer, Mode as SdMode, SdCard, ShortFileName, TimeSource, Timestamp, VolumeIdx, VolumeManager, sdcard::spi::AcquireOpts,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -49,23 +45,14 @@ struct SdSpiDevice<'d> {
 }
 
 impl SpiDevice<u8> for SdSpiDevice<'_> {
-    fn transaction(
-        &mut self,
-        operations: &mut [Operation<'_, u8>],
-    ) -> Result<(), Self::Error> {
+    fn transaction(&mut self, operations: &mut [Operation<'_, u8>]) -> Result<(), Self::Error> {
         self.cs.set_low();
 
         let result = operations.iter_mut().try_for_each(|operation| match operation {
             Operation::Read(words) => self.spi.blocking_read(words).map_err(SdSpiError::Spi),
             Operation::Write(words) => self.spi.blocking_write(words).map_err(SdSpiError::Spi),
-            Operation::Transfer(read, write) => self
-                .spi
-                .blocking_transfer(read, write)
-                .map_err(SdSpiError::Spi),
-            Operation::TransferInPlace(words) => self
-                .spi
-                .blocking_transfer_in_place(words)
-                .map_err(SdSpiError::Spi),
+            Operation::Transfer(read, write) => self.spi.blocking_transfer(read, write).map_err(SdSpiError::Spi),
+            Operation::TransferInPlace(words) => self.spi.blocking_transfer_in_place(words).map_err(SdSpiError::Spi),
             Operation::DelayNs(ns) => {
                 block_for(embassy_time::Duration::from_nanos(*ns as u64));
                 Ok(())
@@ -134,9 +121,7 @@ pub fn read_file(
     };
     for directory_name in components {
         if !directory_name.is_empty() {
-            current = current
-                .open_dir(directory_name)
-                .map_err(|_| Error::File)?;
+            current = current.open_dir(directory_name).map_err(|_| Error::File)?;
         }
     }
 
@@ -148,20 +133,19 @@ pub fn read_file(
     let mut lfn = LfnBuffer::new(&mut lfn_storage);
     let mut matched_name: Option<ShortFileName> = None;
 
-    current.iterate_dir_lfn(&mut lfn, |entry, long_name| {
-        if long_name == Some(filename) {
-            matched_name = Some(entry.name);
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    })
-    .map_err(|_| Error::File)?;
+    current
+        .iterate_dir_lfn(&mut lfn, |entry, long_name| {
+            if long_name == Some(filename) {
+                matched_name = Some(entry.name);
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .map_err(|_| Error::File)?;
 
     let matched_name = matched_name.ok_or(Error::File)?;
-    let file = current
-        .open_file_in_dir(matched_name, SdMode::ReadOnly)
-        .map_err(|_| Error::File)?;
+    let file = current.open_file_in_dir(matched_name, SdMode::ReadOnly).map_err(|_| Error::File)?;
 
     let mut total = 0;
     let mut chunk = [0; 512];

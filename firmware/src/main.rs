@@ -17,8 +17,8 @@ use panic_halt as _;
 use {defmt_rtt as _, panic_probe as _};
 
 use embassy_executor::Spawner;
-use embassy_stm32::timer::low_level::Timer;
 use embassy_stm32::dma;
+use embassy_stm32::timer::low_level::Timer;
 
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
@@ -56,16 +56,8 @@ async fn main(_spawner: Spawner) {
     #[cfg(feature = "defmt")]
     defmt::flush();
 
-    let mut hub75_top = hub75::Hub75::new(
-        dma::Channel::new(peripherals.GPDMA1_CH0, hub75::Irqs),
-        0,
-        hub75::GpioPort::G,
-    );
-    let mut hub75_bottom = hub75::Hub75::new(
-        dma::Channel::new(peripherals.GPDMA1_CH1, hub75::Irqs),
-        1,
-        hub75::GpioPort::F,
-    );
+    let mut hub75_top = hub75::Hub75::new(dma::Channel::new(peripherals.GPDMA1_CH0, hub75::Irqs), 0, hub75::GpioPort::G);
+    let mut hub75_bottom = hub75::Hub75::new(dma::Channel::new(peripherals.GPDMA1_CH1, hub75::Irqs), 1, hub75::GpioPort::F);
 
     let memory_top = hub75::scan_memory_top();
     hub75_top.refresh_memory(&panel_top, memory_top);

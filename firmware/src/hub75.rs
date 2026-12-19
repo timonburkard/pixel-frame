@@ -105,7 +105,9 @@ fn gpio_output_register(port: GpioPort) -> *mut u16 {
 
 impl Panel {
     pub const fn new() -> Self {
-        Self { pixels: [[Rgb { r: 0, g: 0, b: 0 }; WIDTH]; HEIGHT] }
+        Self {
+            pixels: [[Rgb { r: 0, g: 0, b: 0 }; WIDTH]; HEIGHT],
+        }
     }
 
     pub fn set_pixel(&mut self, x: usize, y: usize, color: Rgb) {
@@ -113,7 +115,6 @@ impl Panel {
             self.pixels[y][x] = color;
         }
     }
-
 }
 
 impl Default for Panel {

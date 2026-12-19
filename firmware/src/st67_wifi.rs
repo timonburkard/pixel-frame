@@ -85,8 +85,7 @@ pub async fn wait_for_wifi_ip(module: &mut St67Spi<'_>) -> Result<(), SsidQueryE
                     event.copy_within(event_len - keep..event_len, 0);
                     event_len = keep;
                 }
-                event[event_len..event_len + exchange.response_len]
-                    .copy_from_slice(&response[..exchange.response_len]);
+                event[event_len..event_len + exchange.response_len].copy_from_slice(&response[..exchange.response_len]);
                 event_len += exchange.response_len;
                 if event[..event_len].windows(WIFI_GOT_IP.len()).any(|window| window == WIFI_GOT_IP) {
                     return Ok(());
