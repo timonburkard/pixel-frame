@@ -1,18 +1,50 @@
-use super::{HEIGHT, Panel, Rgb, WIDTH, st67_http, st67_spi::St67Spi};
+use super::{hub75, sd_card};
+use hub75::{HEIGHT, Panel, Rgb, WIDTH};
 
 const DISPLAY_HEIGHT: usize = HEIGHT * 2;
+const ALBUMS_DIRECTORY: &str = "albums";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Error {
-    Download(st67_http::Error),
+    SdCard(sd_card::Error),
     InvalidPng,
     WrongDimensions,
 }
 
-pub async fn load(module: &mut St67Spi<'_>, panel_top: &mut Panel, panel_bottom: &mut Panel) -> Result<usize, Error> {
-    let mut png_bytes = [0; st67_http::IMAGE_RESPONSE_CAPACITY];
-    let png_len = st67_http::download_png(module, &mut png_bytes).await.map_err(Error::Download)?;
+fn album_path<'a>(album: &str, file: &str, buffer: &'a mut [u8]) -> Result<&'a str, Error> {
+    let required = ALBUMS_DIRECTORY.len() + 1 + album.len() + 1 + file.len();
+    if required > buffer.len() {
+        return Err(Error::SdCard(sd_card::Error::TooLarge));
+    }
+
+    let mut used = 0;
+    buffer[used..used + ALBUMS_DIRECTORY.len()].copy_from_slice(ALBUMS_DIRECTORY.as_bytes());
+    used += ALBUMS_DIRECTORY.len();
+    buffer[used] = b'/';
+    used += 1;
+    buffer[used..used + album.len()].copy_from_slice(album.as_bytes());
+    used += album.len();
+    buffer[used] = b'/';
+    used += 1;
+    buffer[used..used + file.len()].copy_from_slice(file.as_bytes());
+    used += file.len();
+
+    core::str::from_utf8(&buffer[..used]).map_err(|_| Error::SdCard(sd_card::Error::File))
+}
+
+pub fn load(
+    sd_pins: sd_card::SdPins<'_>,
+    album: &str,
+    file: &str,
+    panel_top: &mut Panel,
+    panel_bottom: &mut Panel,
+) -> Result<usize, Error> {
+    let mut png_bytes = [0; 64 * 1024];
+    let mut path = [0u8; 128];
+    let path = album_path(album, file, &mut path)?;
+
+    let png_len = sd_card::read_file(sd_pins, path, &mut png_bytes).map_err(Error::SdCard)?;
 
     let header = minipng::decode_png_header(&png_bytes[..png_len]).map_err(|_| Error::InvalidPng)?;
     if header.width() as usize != WIDTH || header.height() as usize != DISPLAY_HEIGHT {

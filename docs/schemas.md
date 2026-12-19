@@ -1,5 +1,18 @@
 # Schemas
 
+## NUCLEO-U575ZI-Q --> Adafruit 4682 SD card breakout
+
+The initial SD card integration uses SPI2 and FAT32.
+
+| Signal | STM32 pin | NUCLEO-U575ZI-Q |
+| ------ | --------- | --------------- |
+| 3V3    | -         | 3V3             |
+| GND    | -         | GND             |
+| SCK    | PB13      | CN12-30         |
+| MOSI   | PB15      | CN12-26         |
+| MISO   | PB14      | CN12-28         |
+| CS     | PB11      | CN12-18         |
+
 ## Nucleo --> HUB75E
 
 The firmware drives two HUB75E panels. GPIOE drives the top panel and GPIOD drives the bottom panel.

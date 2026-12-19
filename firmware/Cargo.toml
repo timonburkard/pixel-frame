@@ -28,6 +28,9 @@ embassy-stm32 = { version = "0.6.0", features = [
 ] }
 embassy-sync = "0.8.0"
 embassy-time = { version = "0.5.1", features = ["tick-hz-32_768"] }
+embedded-hal = "1.0.0"
+embassy-embedded-hal = "0.6.0"
+embedded-sdmmc = { version = "0.10.0", default-features = false, features = ["defmt-log"] }
 minipng = { version = "1.0.0", default-features = false, features = ["adler"] }
 panic-halt = "1.0.0"
 panic-probe = { version = "1.0.0", features = ["print-defmt"], optional = true }
