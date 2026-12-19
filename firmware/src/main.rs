@@ -2,6 +2,7 @@
 #![no_main]
 
 mod remote_image;
+mod sd_card;
 mod st67_http;
 pub mod st67_spi;
 #[cfg(feature = "defmt")]
@@ -561,6 +562,23 @@ async fn query_connected_ssid(module: &mut st67_spi::St67Spi<'_>, ssid: &mut [u8
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
     let peripherals = init_stm32();
+
+    match sd_card::init(
+        peripherals.SPI2,
+        peripherals.PB13,
+        peripherals.PB15,
+        peripherals.PB14,
+        peripherals.PB11,
+    ) {
+        Ok(()) => {
+            #[cfg(feature = "defmt")]
+            defmt::info!("SD card mounted");
+        }
+        Err(error) => {
+            #[cfg(feature = "defmt")]
+            defmt::error!("SD card initialization failed: {:?}", error);
+        }
+    }
 
     let mut st67_spi = st67_spi::St67Spi::new(
         peripherals.SPI1,
