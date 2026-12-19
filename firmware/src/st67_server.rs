@@ -15,8 +15,9 @@ const SET_HOSTNAME_COMMAND: &[u8] = b"AT+CWHOSTNAME=\"pixel-frame\"\r\n";
 
 const INDEX_HTML: &[u8] = br#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Pixel Frame</title><style>body{font-family:sans-serif;margin:2rem}select,button{font-size:1.1rem;padding:.5rem;margin:.25rem}pre{color:#555}</style></head><body><h1>Pixel Frame</h1><label>Album <select id="album"></select></label><label>Image <select id="image"></select></label><button id="display">Display</button><pre id="result"></pre><script>
 let current={};
-async function loadAlbums(){const d=await(await fetch('/api/albums')).json();current=await(await fetch('/api/display')).json();album.innerHTML=d.albums.map(x=>`<option>${x}</option>`).join('');album.value=current.album;if(album.selectedIndex<0)album.selectedIndex=0;await loadImages()}
-async function loadImages(){const d=await(await fetch('/api/albums/'+encodeURIComponent(album.value))).json();image.innerHTML=d.images.map(x=>`<option>${x}</option>`).join('');if(album.value==current.album)image.value=current.image;if(image.selectedIndex<0)image.selectedIndex=0}
+const byName=(a,b)=>a.localeCompare(b,undefined,{numeric:true,sensitivity:'base'});
+async function loadAlbums(){const d=await(await fetch('/api/albums')).json();current=await(await fetch('/api/display')).json();album.innerHTML=d.albums.sort(byName).map(x=>`<option>${x}</option>`).join('');album.value=current.album;if(album.selectedIndex<0)album.selectedIndex=0;await loadImages()}
+async function loadImages(){const d=await(await fetch('/api/albums/'+encodeURIComponent(album.value))).json();image.innerHTML=d.images.sort(byName).map(x=>`<option>${x}</option>`).join('');if(album.value==current.album)image.value=current.image;if(image.selectedIndex<0)image.selectedIndex=0}
 display.onclick=async()=>{const r=await fetch('/api/display',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({album:album.value,image:image.value})});result.textContent=await r.text();if(r.ok)current={album:album.value,image:image.value}}
 album.onchange=loadImages;loadAlbums();
 </script></body></html>"#;
