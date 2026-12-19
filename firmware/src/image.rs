@@ -1,6 +1,7 @@
 use embassy_stm32::{Peri, peripherals};
 
-use super::{HEIGHT, Panel, Rgb, WIDTH, sd_card};
+use super::{hub75, sd_card};
+use hub75::{HEIGHT, Panel, Rgb, WIDTH};
 
 const DISPLAY_HEIGHT: usize = HEIGHT * 2;
 const ALBUMS_DIRECTORY: &str = "albums";

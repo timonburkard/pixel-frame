@@ -25,16 +25,6 @@ pub enum Error {
     TooLarge,
 }
 
-#[derive(Clone, Copy, Debug)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
-pub enum VolumeError {
-    Format,
-    NoVolume,
-    AlreadyOpen,
-    Device,
-    Other,
-}
-
 #[derive(Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 enum SdSpiError {
@@ -102,67 +92,6 @@ impl TimeSource for FixedClock {
     fn get_timestamp(&self) -> Timestamp {
         Timestamp::from_calendar(2026, 1, 1, 0, 0, 0).unwrap()
     }
-}
-
-pub fn init(
-    spi: Peri<'_, peripherals::SPI2>,
-    sck: Peri<'_, peripherals::PB13>,
-    mosi: Peri<'_, peripherals::PB15>,
-    miso: Peri<'_, peripherals::PB14>,
-    cs: Peri<'_, peripherals::PB11>,
-) -> Result<(), Error> {
-    let mut config = Config::default();
-    config.mode = Mode {
-        polarity: Polarity::IdleLow,
-        phase: Phase::CaptureOnFirstTransition,
-    };
-    config.bit_order = BitOrder::MsbFirst;
-    config.frequency = Hertz(400_000);
-    config.miso_pull = Pull::Up;
-
-    let spi = Spi::new_blocking(spi, sck, mosi, miso, config);
-    let mut cs = Output::new(cs, Level::High, Speed::VeryHigh);
-    cs.set_high();
-
-    let device = SdSpiDevice { spi, cs };
-    let mut acquire_options = AcquireOpts::default();
-    acquire_options.use_crc = false;
-    let card = SdCard::new_with_options(device, BlockingDelay, acquire_options);
-
-    let capacity = card.num_bytes().map_err(|_| Error::Card)?;
-    #[cfg(feature = "defmt")]
-    defmt::info!("SD card capacity: {} bytes", capacity);
-
-    let volume_mgr = VolumeManager::new(card, FixedClock);
-    let volume = match volume_mgr.open_volume(VolumeIdx(0)) {
-        Ok(volume) => volume,
-        Err(error) => {
-            let volume_error = match error {
-                embedded_sdmmc::Error::FormatError(message) => {
-                    #[cfg(feature = "defmt")]
-                    defmt::error!("SD format error: {}", message);
-                    VolumeError::Format
-                }
-                embedded_sdmmc::Error::NoSuchVolume => VolumeError::NoVolume,
-                embedded_sdmmc::Error::VolumeAlreadyOpen => VolumeError::AlreadyOpen,
-                embedded_sdmmc::Error::DeviceError(_) => VolumeError::Device,
-                _ => VolumeError::Other,
-            };
-            #[cfg(feature = "defmt")]
-            defmt::error!("SD volume error: {:?}", volume_error);
-            return Err(Error::Volume);
-        }
-    };
-    let root = volume.open_root_dir().map_err(|_| Error::Volume)?;
-
-    root.iterate_dir(|entry| {
-        #[cfg(feature = "defmt")]
-        defmt::info!("SD card entry: {}", entry.name);
-        ControlFlow::<()>::Continue(())
-    })
-    .map_err(|_| Error::Volume)?;
-
-    Ok(())
 }
 
 pub fn read_file(

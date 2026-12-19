@@ -1,4 +1,4 @@
-use super::{HEIGHT, Panel, Rgb, WIDTH};
+use super::hub75::{HEIGHT, Panel, Rgb, WIDTH};
 
 const TEST_IMAGE: &[u8; WIDTH * HEIGHT * 3 * 2] = include_bytes!("../assets/kingfisher_darker_128x128.rgb");
 
