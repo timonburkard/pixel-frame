@@ -8,8 +8,6 @@ use super::{
 };
 
 const BUFFER_SIZE: usize = 2048;
-// Holds the whole response including the index page.
-const RESPONSE_SIZE: usize = 4096;
 const SOCKET_CHUNK_SIZE: usize = 1200;
 const NAME_SIZE: usize = 128;
 // Bounds the work per request or playback step when images fail to load (random mode may repeat candidates).
@@ -17,15 +15,7 @@ const MAX_LOAD_ATTEMPTS: usize = 16;
 // Sent in DHCP requests; at most 32 characters.
 const SET_HOSTNAME_COMMAND: &[u8] = b"AT+CWHOSTNAME=\"pixel-frame\"\r\n";
 
-const INDEX_HTML: &[u8] = br#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Pixel Frame</title><style>body{font-family:sans-serif;margin:2rem}select,button{font-size:1.1rem;padding:.5rem;margin:.25rem}pre{color:#555}</style></head><body><h1>Pixel Frame</h1><label>Album <select id="album"></select></label><label>Image <select id="image"></select></label><button id="display">Display</button><p><label>Playback <select id="playback"><option>off</option><option>sequential</option><option>random</option></select></label><label>Interval (s) <input id="interval" type="number" min="2" max="86400" style="width:5rem"></label><button id="save">Save</button></p><pre id="result"></pre><script>
-const byName=(a,b)=>a.localeCompare(b,undefined,{numeric:true,sensitivity:'base'});
-async function loadAlbums(){const d=await(await fetch('/api/albums')).json();const current=await(await fetch('/api/display')).json();album.innerHTML=d.albums.sort(byName).map(x=>`<option>${x}</option>`).join('');album.value=current.album;if(album.selectedIndex<0)album.selectedIndex=0;await loadImages()}
-async function loadImages(){const d=await(await fetch('/api/albums/'+encodeURIComponent(album.value))).json();image.innerHTML='<option value=""></option>'+d.images.sort(byName).map(x=>`<option>${x}</option>`).join('')}
-display.onclick=async()=>{const b={album:album.value};if(image.value)b.image=image.value;const r=await fetch('/api/display',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});result.textContent=await r.text()}
-async function loadSettings(){const s=await(await fetch('/api/settings')).json();playback.value=s.playback;interval.value=s.interval}
-save.onclick=async()=>{const r=await fetch('/api/settings',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({playback:playback.value,interval:+interval.value})});result.textContent=await r.text()}
-album.onchange=loadImages;loadAlbums().then(loadSettings);
-</script></body></html>"#;
+const INDEX_HTML: &[u8] = include_bytes!("../web/index.html");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -169,7 +159,7 @@ pub async fn serve(
 
     let mut request = [0u8; BUFFER_SIZE];
     let mut request_len = 0;
-    let mut response = [0u8; RESPONSE_SIZE];
+    let mut response = [0u8; BUFFER_SIZE];
     let mut scratch = [0u8; BUFFER_SIZE];
     let mut display = Display {
         panel_top,
@@ -226,7 +216,7 @@ pub async fn serve(
             }
 
             if let Some(request_end) = complete_request(&request[..request_len]) {
-                let response_len = handle_request(
+                let reply = handle_request(
                     &request[..request_end],
                     &mut response,
                     sd_ctx,
@@ -234,7 +224,11 @@ pub async fn serve(
                     &mut player,
                     &mut selection,
                 );
-                if let Err(error) = send_http_response(module, link_id, &response[..response_len]).await {
+                let mut sent = send_http_response(module, link_id, &response[..reply.len]).await;
+                if sent.is_ok() && !reply.static_body.is_empty() {
+                    sent = send_http_response(module, link_id, reply.static_body).await;
+                }
+                if let Err(error) = sent {
                     #[cfg(feature = "defmt")]
                     defmt::error!("ST67 HTTP response failed: {:?}", error);
                 }
@@ -405,7 +399,7 @@ fn handle_request(
     display: &mut Display<'_>,
     player: &mut playback::Player,
     selection: &mut Selection,
-) -> usize {
+) -> Reply {
     let line_end = find(request, b"\r\n").unwrap_or(request.len());
     let mut parts = request[..line_end].split(|byte| *byte == b' ');
     let method = parts.next().unwrap_or(&[]);
@@ -418,7 +412,7 @@ fn handle_request(
     );
 
     if method == b"GET" && (path == b"/" || path == b"/index.html") {
-        return http_response(response, b"200 OK", b"text/html", INDEX_HTML);
+        return http_static_response(response, b"200 OK", b"text/html; charset=utf-8", INDEX_HTML);
     }
     if method == b"GET" && path == b"/api/albums" {
         let mut body = [0u8; BUFFER_SIZE];
@@ -576,19 +570,39 @@ fn parse_display_request<'a>(body: &[u8], album_output: &'a mut [u8], image_outp
     Some((album, image))
 }
 
-fn http_response(response: &mut [u8], status: &[u8], content_type: &[u8], body: &[u8]) -> usize {
+/// An HTTP response: the first `len` bytes of the response buffer, followed by `static_body`.
+struct Reply {
+    len: usize,
+    static_body: &'static [u8],
+}
+
+/// Writes a response with `body` into the response buffer.
+fn http_response(response: &mut [u8], status: &[u8], content_type: &[u8], body: &[u8]) -> Reply {
+    let mut len = http_header(response, status, content_type, body.len());
+    if len + body.len() <= response.len() {
+        response[len..len + body.len()].copy_from_slice(body);
+        len += body.len();
+    }
+    Reply { len, static_body: &[] }
+}
+
+/// Writes only the header into the response buffer; `body` is sent from flash without copying, so it can be
+/// larger than the buffer.
+fn http_static_response(response: &mut [u8], status: &[u8], content_type: &[u8], body: &'static [u8]) -> Reply {
+    Reply {
+        len: http_header(response, status, content_type, body.len()),
+        static_body: body,
+    }
+}
+
+fn http_header(response: &mut [u8], status: &[u8], content_type: &[u8], body_len: usize) -> usize {
     let mut len = append_text(response, 0, b"HTTP/1.1 ");
     len = append_text(response, len, status);
     len = append_text(response, len, b"\r\nContent-Type: ");
     len = append_text(response, len, content_type);
     len = append_text(response, len, b"\r\nContent-Length: ");
-    len = append_decimal(response, len, body.len());
-    len = append_text(response, len, b"\r\nConnection: close\r\n\r\n");
-    if len + body.len() <= response.len() {
-        response[len..len + body.len()].copy_from_slice(body);
-        len += body.len();
-    }
-    len
+    len = append_decimal(response, len, body_len);
+    append_text(response, len, b"\r\nConnection: close\r\n\r\n")
 }
 
 async fn send_http_response(module: &mut St67Spi<'_>, link_id: usize, response: &[u8]) -> Result<(), Error> {

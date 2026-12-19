@@ -1,0 +1,106 @@
+<!doctype html>
+<html>
+
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width">
+    <title>Pixel Frame</title>
+    <style>
+        body {
+            font-family: sans-serif;
+            margin: 2rem;
+        }
+
+        select,
+        button {
+            font-size: 1.1rem;
+            padding: .5rem;
+            margin: .25rem;
+        }
+
+        pre {
+            color: #555;
+        }
+    </style>
+</head>
+
+<body>
+    <h1>Pixel Frame</h1>
+
+    <label>Album <select id="album"></select></label>
+    <label>Image <select id="image"></select></label>
+    <button id="display">Display</button>
+
+    <p>
+        <label>Playback
+            <select id="playback">
+                <option>off</option>
+                <option>sequential</option>
+                <option>random</option>
+            </select>
+        </label>
+        <label>Interval <input id="interval" type="number" min="1" max="86400" style="width: 5rem"> (s)</label>
+        <button id="save">Save</button>
+    </p>
+
+    <pre id="result"></pre>
+
+    <script>
+        const album = document.getElementById('album');
+        const image = document.getElementById('image');
+        const playback = document.getElementById('playback');
+        const interval = document.getElementById('interval');
+        const result = document.getElementById('result');
+
+        // Same order as the firmware's playback: case-insensitive, numbers compared by value.
+        const byName = (a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
+
+        const getJson = async (path) => (await fetch(path)).json();
+
+        async function put(path, body) {
+            const response = await fetch(path, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body),
+            });
+            result.textContent = await response.text();
+        }
+
+        async function loadAlbums() {
+            const { albums } = await getJson('/api/albums');
+            const current = await getJson('/api/display');
+            album.innerHTML = albums.sort(byName).map((name) => `<option>${name}</option>`).join('');
+            album.value = current.album;
+            if (album.selectedIndex < 0) album.selectedIndex = 0;
+            await loadImages();
+        }
+
+        async function loadImages() {
+            const { images } = await getJson('/api/albums/' + encodeURIComponent(album.value));
+            // The empty option plays the album from its first image.
+            image.innerHTML = '<option value=""></option>' + images.sort(byName).map((name) => `<option>${name}</option>`).join('');
+        }
+
+        async function loadSettings() {
+            const settings = await getJson('/api/settings');
+            playback.value = settings.playback;
+            interval.value = settings.interval;
+        }
+
+        document.getElementById('display').onclick = () => {
+            const body = { album: album.value };
+            if (image.value) body.image = image.value;
+            return put('/api/display', body);
+        };
+
+        document.getElementById('save').onclick = () =>
+            put('/api/settings', { playback: playback.value, interval: Number(interval.value) });
+
+        album.onchange = loadImages;
+
+        // The frame serves one connection at a time, so requests are sent one after another.
+        loadAlbums().then(loadSettings);
+    </script>
+</body>
+
+</html>
