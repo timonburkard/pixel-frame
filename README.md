@@ -35,14 +35,15 @@ The SD card is structured like this:
 
 Available API endpoints:
 
-| Method | Endpoint              | Description                                        |
-| ------ | --------------------- | -------------------------------------------------- |
-| `GET`  | `/api/albums`         | Lists album directories                            |
-| `GET`  | `/api/albums/<album>` | Lists PNG images in an album (URL-encoded)         |
-| `GET`  | `/api/display`        | Returns the currently displayed album/image        |
-| `PUT`  | `/api/display`        | Displays an album, starting at an (optional) image |
-| `GET`  | `/api/settings`       | Returns the playback settings                      |
-| `PUT`  | `/api/settings`       | Changes and saves the playback settings            |
+| Method | Endpoint                      | Description                                        |
+| ------ | ----------------------------- | -------------------------------------------------- |
+| `GET`  | `/api/albums`                 | Lists album directories                            |
+| `GET`  | `/api/albums/<album>`         | Lists PNG images in an album (URL-encoded)         |
+| `GET`  | `/api/albums/<album>/<image>` | Returns a PNG image file (URL-encoded)             |
+| `GET`  | `/api/display`                | Returns the currently displayed album/image        |
+| `PUT`  | `/api/display`                | Displays an album, starting at an (optional) image |
+| `GET`  | `/api/settings`               | Returns the playback settings                      |
+| `PUT`  | `/api/settings`               | Changes and saves the playback settings            |
 
 Example display request (`PUT /api/display`, same shape as the `GET` response):
 
@@ -67,7 +68,7 @@ Example settings request (`PUT /api/settings`, same shape as the `GET` response)
 | Setting    | Values                                                                                                                                         |
 | ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
 | `playback` | `off`: keep the current image; `sequential`: next image by name, starting over after the last one; `random`: a random other image of the album |
-| `interval` | Seconds per image, `2` to `86400`                                                                                                              |
+| `interval` | Seconds per image, `3` to `86400`                                                                                                              |
 
 Both members are optional in a request; omitted ones keep their value. Changes apply immediately, and each display request restarts the interval. Images that fail to load are skipped.
 

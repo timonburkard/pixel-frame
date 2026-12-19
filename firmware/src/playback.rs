@@ -7,7 +7,7 @@ use super::{json, sd_card};
 /// Settings file in the SD card's root directory. Only 8.3 names can be created.
 const SETTINGS_FILE: &str = "SETTINGS.TXT";
 // Loading an image takes about a second.
-const MIN_INTERVAL_SECS: u64 = 1;
+const MIN_INTERVAL_SECS: u64 = 3;
 const MAX_INTERVAL_SECS: u64 = 24 * 60 * 60;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

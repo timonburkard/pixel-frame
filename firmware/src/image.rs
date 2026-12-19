@@ -39,6 +39,24 @@ fn album_path<'a>(album: &str, file: &str, buffer: &'a mut [u8]) -> Result<&'a s
     core::str::from_utf8(&buffer[..used]).map_err(|_| Error::SdCard(sd_card::Error::File))
 }
 
+/// Reads an album's PNG file into the PNG buffer and returns its length; see [`png_buffer`].
+pub fn read_png(sd_ctx: &mut sd_card::SdContext<'_>, album: &str, file: &str) -> Result<usize, Error> {
+    // SAFETY: only called from the main task, and no slice from `png_buffer` is alive while it runs.
+    let png_bytes = unsafe { &mut *core::ptr::addr_of_mut!(PNG_BUFFER) };
+    let mut path = [0u8; 128];
+    let path = album_path(album, file, &mut path)?;
+    sd_card::read_file(sd_ctx, path, png_bytes).map_err(Error::SdCard)
+}
+
+/// The first `len` bytes of the PNG buffer, as filled by the last [`read_png`] or [`load`].
+///
+/// The slice must be dropped before the next call to either, which overwrite the buffer.
+pub fn png_buffer(len: usize) -> &'static [u8] {
+    // SAFETY: see above; the buffer is only written by `read_png` and `load`.
+    let png_bytes = unsafe { &*core::ptr::addr_of!(PNG_BUFFER) };
+    &png_bytes[..len.min(PNG_BUFFER_SIZE)]
+}
+
 pub fn load(
     sd_ctx: &mut sd_card::SdContext<'_>,
     album: &str,
@@ -46,20 +64,17 @@ pub fn load(
     panel_top: &mut Panel,
     panel_bottom: &mut Panel,
 ) -> Result<usize, Error> {
-    // SAFETY: `load` is synchronous and only called from the main task, so these buffers are never aliased.
-    let png_bytes = unsafe { &mut *core::ptr::addr_of_mut!(PNG_BUFFER) };
+    let png_len = read_png(sd_ctx, album, file)?;
+    let png_bytes = png_buffer(png_len);
+    // SAFETY: `load` is synchronous and only called from the main task, so this buffer is never aliased.
     let decoded = unsafe { &mut *core::ptr::addr_of_mut!(DECODE_BUFFER) };
-    let mut path = [0u8; 128];
-    let path = album_path(album, file, &mut path)?;
 
-    let png_len = sd_card::read_file(sd_ctx, path, png_bytes).map_err(Error::SdCard)?;
-
-    let header = minipng::decode_png_header(&png_bytes[..png_len]).map_err(|_| Error::InvalidPng)?;
+    let header = minipng::decode_png_header(png_bytes).map_err(|_| Error::InvalidPng)?;
     if header.width() as usize != WIDTH || header.height() as usize != DISPLAY_HEIGHT {
         return Err(Error::WrongDimensions);
     }
 
-    let mut image = minipng::decode_png(&png_bytes[..png_len], decoded).map_err(|_| Error::InvalidPng)?;
+    let mut image = minipng::decode_png(png_bytes, decoded).map_err(|_| Error::InvalidPng)?;
     image.convert_to_rgba8bpc().map_err(|_| Error::InvalidPng)?;
 
     let pixels = image.pixels();

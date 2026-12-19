@@ -10,6 +10,8 @@ use super::{
 const BUFFER_SIZE: usize = 2048;
 const SOCKET_CHUNK_SIZE: usize = 1200;
 const NAME_SIZE: usize = 128;
+// Images rarely change; lets the browser reuse gallery thumbnails instead of reloading them over the slow link.
+const IMAGE_CACHE_HEADER: &[u8] = b"Cache-Control: max-age=600\r\n";
 // Bounds the work per request or playback step when images fail to load (random mode may repeat candidates).
 const MAX_LOAD_ATTEMPTS: usize = 16;
 // Sent in DHCP requests; at most 32 characters.
@@ -224,9 +226,15 @@ pub async fn serve(
                     &mut player,
                     &mut selection,
                 );
+                let body = match reply.body {
+                    Body::None => &[],
+                    Body::Static(body) => body,
+                    // Nothing reads an image into the buffer until the next loop iteration.
+                    Body::PngBuffer(len) => image::png_buffer(len),
+                };
                 let mut sent = send_http_response(module, link_id, &response[..reply.len]).await;
-                if sent.is_ok() && !reply.static_body.is_empty() {
-                    sent = send_http_response(module, link_id, reply.static_body).await;
+                if sent.is_ok() && !body.is_empty() {
+                    sent = send_http_response(module, link_id, body).await;
                 }
                 if let Err(error) = sent {
                     #[cfg(feature = "defmt")]
@@ -430,11 +438,31 @@ fn handle_request(
         return http_response(response, b"200 OK", b"application/json", &body[..body_len]);
     }
     if method == b"GET" && path.starts_with(b"/api/albums/") {
+        // Split before decoding so that an encoded `%2F` cannot act as a separator.
+        let rest = &path[b"/api/albums/".len()..];
+        let (album_segment, image_segment) = match rest.iter().position(|byte| *byte == b'/') {
+            Some(slash) => (&rest[..slash], Some(&rest[slash + 1..])),
+            None => (rest, None),
+        };
         let mut album_buffer = [0u8; NAME_SIZE];
-        let album = match percent_decode(&path[b"/api/albums/".len()..], &mut album_buffer) {
+        let album = match percent_decode(album_segment, &mut album_buffer) {
             Some(album) if is_valid_name(album) => album,
             _ => return http_response(response, b"400 Bad Request", b"text/plain", b"invalid album"),
         };
+        if let Some(image_segment) = image_segment {
+            let mut image_buffer = [0u8; NAME_SIZE];
+            let image_name = match percent_decode(image_segment, &mut image_buffer) {
+                Some(image_name) if is_valid_name(image_name) && is_png_name(image_name) => image_name,
+                _ => return http_response(response, b"400 Bad Request", b"text/plain", b"invalid image"),
+            };
+            return match image::read_png(sd_ctx, album, image_name) {
+                Ok(png_len) => Reply {
+                    len: http_header(response, b"200 OK", b"image/png", png_len, IMAGE_CACHE_HEADER),
+                    body: Body::PngBuffer(png_len),
+                },
+                Err(_) => http_response(response, b"404 Not Found", b"text/plain", b"not found"),
+            };
+        }
         let mut body = [0u8; BUFFER_SIZE];
         let mut body_len = append_text(&mut body, 0, b"{\"album\":");
         body_len = append_json_string(&mut body, body_len, album.as_bytes());
@@ -527,6 +555,10 @@ fn handle_request(
     http_response(response, b"404 Not Found", b"text/plain", b"not found")
 }
 
+fn is_png_name(name: &str) -> bool {
+    name.len() > 4 && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".png")
+}
+
 fn is_valid_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\'])
 }
@@ -570,39 +602,50 @@ fn parse_display_request<'a>(body: &[u8], album_output: &'a mut [u8], image_outp
     Some((album, image))
 }
 
-/// An HTTP response: the first `len` bytes of the response buffer, followed by `static_body`.
+/// An HTTP response: the first `len` bytes of the response buffer, followed by `body`.
 struct Reply {
     len: usize,
-    static_body: &'static [u8],
+    body: Body,
+}
+
+/// Response body that is sent without copying it into the response buffer, so it can be larger than the buffer.
+enum Body {
+    None,
+    Static(&'static [u8]),
+    /// The first bytes of the PNG buffer, see [`image::png_buffer`].
+    PngBuffer(usize),
 }
 
 /// Writes a response with `body` into the response buffer.
 fn http_response(response: &mut [u8], status: &[u8], content_type: &[u8], body: &[u8]) -> Reply {
-    let mut len = http_header(response, status, content_type, body.len());
+    let mut len = http_header(response, status, content_type, body.len(), b"");
     if len + body.len() <= response.len() {
         response[len..len + body.len()].copy_from_slice(body);
         len += body.len();
     }
-    Reply { len, static_body: &[] }
+    Reply { len, body: Body::None }
 }
 
 /// Writes only the header into the response buffer; `body` is sent from flash without copying, so it can be
 /// larger than the buffer.
 fn http_static_response(response: &mut [u8], status: &[u8], content_type: &[u8], body: &'static [u8]) -> Reply {
     Reply {
-        len: http_header(response, status, content_type, body.len()),
-        static_body: body,
+        len: http_header(response, status, content_type, body.len(), b""),
+        body: Body::Static(body),
     }
 }
 
-fn http_header(response: &mut [u8], status: &[u8], content_type: &[u8], body_len: usize) -> usize {
+/// `extra_headers` are complete header lines, each ending with `\r\n`.
+fn http_header(response: &mut [u8], status: &[u8], content_type: &[u8], body_len: usize, extra_headers: &[u8]) -> usize {
     let mut len = append_text(response, 0, b"HTTP/1.1 ");
     len = append_text(response, len, status);
     len = append_text(response, len, b"\r\nContent-Type: ");
     len = append_text(response, len, content_type);
     len = append_text(response, len, b"\r\nContent-Length: ");
     len = append_decimal(response, len, body_len);
-    append_text(response, len, b"\r\nConnection: close\r\n\r\n")
+    len = append_text(response, len, b"\r\n");
+    len = append_text(response, len, extra_headers);
+    append_text(response, len, b"Connection: close\r\n\r\n")
 }
 
 async fn send_http_response(module: &mut St67Spi<'_>, link_id: usize, response: &[u8]) -> Result<(), Error> {
