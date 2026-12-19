@@ -3,7 +3,7 @@
 [package]
 edition = "2024"
 name = "pixel-frame"
-version = "0.2.0"
+version = "0.3.0"
 
 [dependencies]
 cortex-m = { version = "0.7.9", features = [
@@ -43,7 +43,8 @@ bench = false
 [profile.dev]
 debug = 2
 lto = false
-opt-level = 0
+# opt-level 0 overflows the ~50 KB stack left next to the HUB75 DMA buffers.
+opt-level = 1
 incremental = true
 
 [profile.release]

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.3.0] -- 2026-12-19
+
+### Added
+
+- [sd]  integrated SD card to host the albums with the images
+- [web] added simple webserver with APIs `albums`, `albums/<album>` and `display`
+
 ## [v0.2.0] -- 2026-11-09
 
 ### Added

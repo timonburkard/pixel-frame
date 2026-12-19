@@ -3,6 +3,12 @@ use hub75::{HEIGHT, Panel, Rgb, WIDTH};
 
 const DISPLAY_HEIGHT: usize = HEIGHT * 2;
 const ALBUMS_DIRECTORY: &str = "albums";
+const PNG_BUFFER_SIZE: usize = 64 * 1024;
+const DECODE_BUFFER_SIZE: usize = WIDTH * DISPLAY_HEIGHT * 4 + DISPLAY_HEIGHT;
+
+// Kept in static RAM: ~130 KB on the stack overflows it and corrupts .bss.
+static mut PNG_BUFFER: [u8; PNG_BUFFER_SIZE] = [0; PNG_BUFFER_SIZE];
+static mut DECODE_BUFFER: [u8; DECODE_BUFFER_SIZE] = [0; DECODE_BUFFER_SIZE];
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -34,25 +40,26 @@ fn album_path<'a>(album: &str, file: &str, buffer: &'a mut [u8]) -> Result<&'a s
 }
 
 pub fn load(
-    sd_pins: sd_card::SdPins<'_>,
+    sd_ctx: &mut sd_card::SdContext<'_>,
     album: &str,
     file: &str,
     panel_top: &mut Panel,
     panel_bottom: &mut Panel,
 ) -> Result<usize, Error> {
-    let mut png_bytes = [0; 64 * 1024];
+    // SAFETY: `load` is synchronous and only called from the main task, so these buffers are never aliased.
+    let png_bytes = unsafe { &mut *core::ptr::addr_of_mut!(PNG_BUFFER) };
+    let decoded = unsafe { &mut *core::ptr::addr_of_mut!(DECODE_BUFFER) };
     let mut path = [0u8; 128];
     let path = album_path(album, file, &mut path)?;
 
-    let png_len = sd_card::read_file(sd_pins, path, &mut png_bytes).map_err(Error::SdCard)?;
+    let png_len = sd_card::read_file(sd_ctx, path, png_bytes).map_err(Error::SdCard)?;
 
     let header = minipng::decode_png_header(&png_bytes[..png_len]).map_err(|_| Error::InvalidPng)?;
     if header.width() as usize != WIDTH || header.height() as usize != DISPLAY_HEIGHT {
         return Err(Error::WrongDimensions);
     }
 
-    let mut decoded = [0; WIDTH * DISPLAY_HEIGHT * 4 + DISPLAY_HEIGHT]; // incl. filter bytes
-    let mut image = minipng::decode_png(&png_bytes[..png_len], &mut decoded).map_err(|_| Error::InvalidPng)?;
+    let mut image = minipng::decode_png(&png_bytes[..png_len], decoded).map_err(|_| Error::InvalidPng)?;
     image.convert_to_rgba8bpc().map_err(|_| Error::InvalidPng)?;
 
     let pixels = image.pixels();
