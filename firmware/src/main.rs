@@ -574,6 +574,8 @@ async fn main(_spawner: Spawner) {
         peripherals.PB15,
         peripherals.PB14,
         peripherals.PB11,
+        "album-01",
+        "image_0001.png",
         &mut panel_top,
         &mut panel_bottom,
     ) {

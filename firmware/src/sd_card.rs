@@ -11,7 +11,8 @@ use embedded_hal::spi::{
     Error as SpiErrorTrait, ErrorKind, ErrorType, Operation, SpiDevice,
 };
 use embedded_sdmmc::{
-    Mode as SdMode, SdCard, TimeSource, Timestamp, VolumeIdx, VolumeManager,
+    LfnBuffer, Mode as SdMode, SdCard, ShortFileName, TimeSource, Timestamp, VolumeIdx,
+    VolumeManager,
     sdcard::spi::AcquireOpts,
 };
 
@@ -170,7 +171,7 @@ pub fn read_file(
     mosi: Peri<'_, peripherals::PB15>,
     miso: Peri<'_, peripherals::PB14>,
     cs: Peri<'_, peripherals::PB11>,
-    filename: &str,
+    path: &str,
     output: &mut [u8],
 ) -> Result<usize, Error> {
     let mut config = Config::default();
@@ -196,8 +197,41 @@ pub fn read_file(
     let volume_mgr = VolumeManager::new(card, FixedClock);
     let volume = volume_mgr.open_volume(VolumeIdx(0)).map_err(|_| Error::Volume)?;
     let root = volume.open_root_dir().map_err(|_| Error::Volume)?;
-    let file = root
-        .open_long_name_file_in_dir(filename, SdMode::ReadOnly)
+    let mut current = root;
+
+    let mut components = path.split('/');
+    let Some(filename) = components.next_back() else {
+        return Err(Error::File);
+    };
+    for directory_name in components {
+        if !directory_name.is_empty() {
+            current = current
+                .open_dir(directory_name)
+                .map_err(|_| Error::File)?;
+        }
+    }
+
+    if filename.is_empty() {
+        return Err(Error::File);
+    }
+
+    let mut lfn_storage = [0u8; 256];
+    let mut lfn = LfnBuffer::new(&mut lfn_storage);
+    let mut matched_name: Option<ShortFileName> = None;
+
+    current.iterate_dir_lfn(&mut lfn, |entry, long_name| {
+        if long_name == Some(filename) {
+            matched_name = Some(entry.name);
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .map_err(|_| Error::File)?;
+
+    let matched_name = matched_name.ok_or(Error::File)?;
+    let file = current
+        .open_file_in_dir(matched_name, SdMode::ReadOnly)
         .map_err(|_| Error::File)?;
 
     let mut total = 0;
@@ -213,11 +247,6 @@ pub fn read_file(
         output[total..total + read].copy_from_slice(&chunk[..read]);
         total += read;
     }
-
-    drop(file);
-    drop(root);
-    drop(volume);
-    core::mem::forget(volume_mgr);
 
     Ok(total)
 }
