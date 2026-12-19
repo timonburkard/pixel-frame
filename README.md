@@ -38,23 +38,32 @@ Available API endpoints:
 | Method | Endpoint                      | Description                                        |
 | ------ | ----------------------------- | -------------------------------------------------- |
 | `GET`  | `/api/albums`                 | Lists album directories                            |
+| `POST` | `/api/albums`                 | Creates an album: `{"name": "holiday"}`            |
 | `GET`  | `/api/albums/<album>`         | Lists PNG images in an album (URL-encoded)         |
+| `POST` | `/api/albums/<album>`         | Uploads a PNG image into an album                  |
 | `GET`  | `/api/albums/<album>/<image>` | Returns a PNG image file (URL-encoded)             |
 | `GET`  | `/api/display`                | Returns the currently displayed album/image        |
 | `PUT`  | `/api/display`                | Displays an album, starting at an (optional) image |
 | `GET`  | `/api/settings`               | Returns the playback settings                      |
 | `PUT`  | `/api/settings`               | Changes and saves the playback settings            |
 
+New albums and images can be added on the upload page, `http://<frame-ip>/upload`. The browser crops each image to a square in the middle and scales it to 128 x 128 pixels before uploading it.
+
+The SD card library can only create 8.3 file names, which shapes both endpoints:
+
+- **Albums** (`POST /api/albums`): names have 1 to 8 characters (`a-z`, `0-9`, `_`, `-`). It returns `201`, `409` if the album exists, or `400` for invalid names.
+- **Images** (`POST /api/albums/<album>`, body: the PNG file): the image must be a 128 x 128 PNG of at most 64 KB. The frame names it `img_NNNN.png`, continuing after the highest number at the end of any image name in the album, and returns `201` with `{"status":"ok","image":"img_0001.png"}`. It returns `400` for invalid images, `404` if the album does not exist, and `413` for files that are too large.
+
 Example display request (`PUT /api/display`, same shape as the `GET` response):
 
 ```json
 {
   "album": "album_01",
-  "image": "image_0001.png"
+  "image": "img_0001.png"
 }
 ```
 
-`image` is optional; without it, the album's first image is shown (a random one in `random` playback). Images are ordered by name, case-insensitively and with numbers compared by value (`image_2.png` before `image_10.png`).
+`image` is optional; without it, the album's first image is shown (a random one in `random` playback). Images are ordered by name, case-insensitively and with numbers compared by value (`img_2.png` before `img_10.png`).
 
 Example settings request (`PUT /api/settings`, same shape as the `GET` response):
 

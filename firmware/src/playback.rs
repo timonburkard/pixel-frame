@@ -254,7 +254,7 @@ fn random_image(sd_ctx: &mut sd_card::SdContext<'_>, album: &str, exclude: Optio
 }
 
 /// Natural order like the web page's sorting: case-insensitive, with digit runs compared by value,
-/// so `image_2.png` comes before `image_10.png`. Ties are broken by the raw bytes to get a total order.
+/// so `img_2.png` comes before `img_10.png`. Ties are broken by the raw bytes to get a total order.
 pub fn compare_names(left: &[u8], right: &[u8]) -> Ordering {
     let (mut left_index, mut right_index) = (0, 0);
     while left_index < left.len() && right_index < right.len() {

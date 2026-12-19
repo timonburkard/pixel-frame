@@ -14,10 +14,13 @@ const NAME_SIZE: usize = 128;
 const IMAGE_CACHE_HEADER: &[u8] = b"Cache-Control: max-age=600\r\n";
 // Bounds the work per request or playback step when images fail to load (random mode may repeat candidates).
 const MAX_LOAD_ATTEMPTS: usize = 16;
+// A request whose data stops arriving is answered with 408 and dropped after this time.
+const INCOMPLETE_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 // Sent in DHCP requests; at most 32 characters.
 const SET_HOSTNAME_COMMAND: &[u8] = b"AT+CWHOSTNAME=\"pixel-frame\"\r\n";
 
 const INDEX_HTML: &[u8] = include_bytes!("../web/index.html");
+const UPLOAD_HTML: &[u8] = include_bytes!("../web/upload.html");
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
@@ -169,63 +172,130 @@ pub async fn serve(
         hub75_top,
         hub75_bottom,
     };
-    let mut selection = Selection::new(b"album_01", b"image_0001.png");
+    let mut selection = Selection::new(b"album_01", b"img_0001.png");
     let mut player = playback::Player::new(playback::Settings::load(sd_ctx));
+    let mut large_body: Option<LargeBody> = None;
+    // Link of the request being received, and when its data was last read.
+    let mut active_link: Option<usize> = None;
+    let mut last_read = Instant::now();
+    let mut last_data = Instant::now();
 
     loop {
-        advance_playback(sd_ctx, &mut display, &mut player, &mut selection);
-        if !module.is_ready() {
-            Timer::after_millis(2).await;
-            continue;
+        // Playback loads images into the PNG buffer, which receives the upload.
+        if large_body.is_none() {
+            advance_playback(sd_ctx, &mut display, &mut player, &mut selection);
         }
 
-        let exchange = match module.exchange(st67_spi::AT_TRAFFIC_TYPE, &[], &mut scratch).await {
-            Ok(exchange) => exchange,
-            Err(st67_spi::Error::NotReady) => continue,
-            Err(error) => {
-                #[cfg(feature = "defmt")]
-                defmt::error!("ST67 server poll failed: {:?}", error);
-                Timer::after_millis(10).await;
-                continue;
-            }
-        };
-        if exchange.response_type != st67_spi::AT_TRAFFIC_TYPE {
-            continue;
-        }
-        if exchange.response_len != 0 {
-            #[cfg(feature = "defmt")]
-            defmt::info!(
-                "ST67 server event ({} bytes): {}",
-                exchange.response_len,
-                core::str::from_utf8(&scratch[..exchange.response_len]).unwrap_or("?")
-            );
-        }
-
-        if let Some((link_id, length)) = parse_ipd(&scratch[..exchange.response_len]) {
-            match receive_data(module, link_id, length.min(SOCKET_CHUNK_SIZE), &mut scratch).await {
-                Ok(received_len) => {
-                    if request_len + received_len <= request.len() {
-                        request[request_len..request_len + received_len].copy_from_slice(&scratch[..received_len]);
-                        request_len += received_len;
-                    } else {
-                        request_len = 0;
-                    }
-                }
+        let mut link_to_read = None;
+        if module.is_ready() {
+            let exchange = match module.exchange(st67_spi::AT_TRAFFIC_TYPE, &[], &mut scratch).await {
+                Ok(exchange) => exchange,
+                Err(st67_spi::Error::NotReady) => continue,
                 Err(error) => {
                     #[cfg(feature = "defmt")]
-                    defmt::error!("ST67 socket receive failed: {:?}", error);
+                    defmt::error!("ST67 server poll failed: {:?}", error);
+                    Timer::after_millis(10).await;
+                    continue;
+                }
+            };
+            if exchange.response_type != st67_spi::AT_TRAFFIC_TYPE {
+                continue;
+            }
+            let event = &scratch[..exchange.response_len];
+            if !event.is_empty() {
+                #[cfg(feature = "defmt")]
+                defmt::info!(
+                    "ST67 server event ({} bytes): {}",
+                    event.len(),
+                    core::str::from_utf8(event).unwrap_or("?")
+                );
+            }
+            match parse_ipd(event) {
+                Some((link_id, _)) => link_to_read = Some(link_id),
+                None if contains(event, b"DISCONNECTED") || contains(event, b",CLOSED") => {
+                    // The client went away; drop any partially received request.
+                    request_len = 0;
+                    large_body = None;
+                    active_link = None;
+                }
+                None => {}
+            }
+        } else if let Some(link_id) = active_link
+            && (request_len != 0 || large_body.is_some())
+            && last_data.elapsed() >= INCOMPLETE_REQUEST_TIMEOUT
+        {
+            #[cfg(feature = "defmt")]
+            defmt::warn!(
+                "Dropping incomplete request after {} s without data",
+                INCOMPLETE_REQUEST_TIMEOUT.as_secs()
+            );
+            request_len = 0;
+            large_body = None;
+            active_link = None;
+            let reply = http_response(&mut response, b"408 Request Timeout", b"text/plain", b"request incomplete");
+            if let Err(error) = send_http_response(module, link_id, &response[..reply.len]).await {
+                #[cfg(feature = "defmt")]
+                defmt::error!("ST67 HTTP response failed: {:?}", error);
+            }
+        } else if let Some(link_id) = active_link
+            && (request_len != 0 || large_body.is_some())
+            && last_read.elapsed() >= Duration::from_millis(100)
+        {
+            // A `+IPD` notification may have been consumed while reading data; read again in case data is waiting.
+            link_to_read = Some(link_id);
+        }
+
+        if let Some(link_id) = link_to_read {
+            if active_link != Some(link_id) {
+                last_data = Instant::now();
+            }
+            active_link = Some(link_id);
+            last_read = Instant::now();
+            // Read until the module's buffer is empty, instead of trusting the length in `+IPD`.
+            loop {
+                let received_len = match receive_data(module, link_id, SOCKET_CHUNK_SIZE, &mut scratch).await {
+                    Ok(received_len) => received_len,
+                    // The module answers ERROR when there is no data.
+                    Err(Error::Command) => break,
+                    Err(error) => {
+                        #[cfg(feature = "defmt")]
+                        defmt::error!("ST67 socket receive failed: {:?}", error);
+                        break;
+                    }
+                };
+                if received_len != 0 {
+                    last_data = Instant::now();
+                }
+                receive_request_bytes(&scratch[..received_len], &mut request, &mut request_len, &mut large_body);
+                if received_len < SOCKET_CHUNK_SIZE {
+                    break;
                 }
             }
 
-            if let Some(request_end) = complete_request(&request[..request_len]) {
-                let reply = handle_request(
-                    &request[..request_end],
-                    &mut response,
-                    sd_ctx,
-                    &mut display,
-                    &mut player,
-                    &mut selection,
-                );
+            let complete = match &large_body {
+                Some(body) if body.received >= body.content_length => {
+                    let body = if body.content_length <= image::MAX_PNG_SIZE {
+                        RequestBody::Large(body.content_length)
+                    } else {
+                        RequestBody::TooLarge
+                    };
+                    Some((request_len, request_len, body))
+                }
+                Some(_) => None,
+                None => complete_request(&request[..request_len]).map(|request_end| {
+                    let header_end = find(&request[..request_end], b"\r\n\r\n").map_or(request_end, |index| index + 4);
+                    (header_end, request_end, RequestBody::Small)
+                }),
+            };
+            if let Some((header_end, request_end, body)) = complete {
+                let (head, small_body) = request[..request_end].split_at(header_end);
+                let body = match body {
+                    RequestBody::Small => RequestBodyRef::Small(small_body),
+                    RequestBody::Large(len) => RequestBodyRef::Large(len),
+                    RequestBody::TooLarge => RequestBodyRef::TooLarge,
+                };
+                large_body = None;
+                let reply = handle_request(head, body, &mut response, sd_ctx, &mut display, &mut player, &mut selection);
                 let body = match reply.body {
                     Body::None => &[],
                     Body::Static(body) => body,
@@ -244,6 +314,70 @@ pub async fn serve(
             }
         }
         Timer::after_millis(2).await;
+    }
+}
+
+/// A request body that does not fit into the request buffer. It is received into the PNG buffer if it fits there,
+/// otherwise it is discarded and the request is answered with 413.
+struct LargeBody {
+    content_length: usize,
+    received: usize,
+}
+
+impl LargeBody {
+    fn push(&mut self, data: &[u8]) {
+        let take = data.len().min(self.content_length - self.received);
+        if self.content_length <= image::MAX_PNG_SIZE {
+            image::png_buffer_mut()[self.received..self.received + take].copy_from_slice(&data[..take]);
+        }
+        self.received += take;
+    }
+}
+
+/// Where the body of a complete request is.
+enum RequestBody {
+    Small,
+    Large(usize),
+    TooLarge,
+}
+
+enum RequestBodyRef<'a> {
+    /// In the request buffer, after the header.
+    Small(&'a [u8]),
+    /// The first bytes of the PNG buffer, see [`image::png_buffer`].
+    Large(usize),
+    /// Larger than the PNG buffer; discarded.
+    TooLarge,
+}
+
+/// Appends received bytes to the request; once the header is complete and announces a body that does not fit
+/// into the request buffer, the body goes to `large_body` instead.
+fn receive_request_bytes(mut data: &[u8], request: &mut [u8], request_len: &mut usize, large_body: &mut Option<LargeBody>) {
+    if let Some(body) = large_body {
+        body.push(data);
+        return;
+    }
+    let take = data.len().min(request.len() - *request_len);
+    request[*request_len..*request_len + take].copy_from_slice(&data[..take]);
+    *request_len += take;
+    data = &data[take..];
+
+    if let Some(header_end) = find(&request[..*request_len], b"\r\n\r\n")
+        && let Some(content_length) = header_content_length(&request[..header_end])
+        && header_end + 4 + content_length > request.len()
+    {
+        let body_start = header_end + 4;
+        let mut body = LargeBody {
+            content_length,
+            received: 0,
+        };
+        body.push(&request[body_start..*request_len]);
+        body.push(data);
+        *request_len = body_start;
+        *large_body = Some(body);
+    } else if !data.is_empty() {
+        // Header too long for the request buffer.
+        *request_len = 0;
     }
 }
 
@@ -269,7 +403,9 @@ async fn configure_server(module: &mut St67Spi<'_>) -> Result<(), Error> {
         &b"AT+CIPMUX=1\r\n"[..],
         &b"AT+CIPRECVMODE=1\r\n"[..],
         &b"AT+CIPDINFO=1\r\n"[..],
-        &b"AT+CIPRECVBUF=0,4096\r\n"[..],
+        // Same as ST's driver (W6X_NET_RECV_BUFFER_SIZE). With 4096, the module accepted up to 4608 bytes
+        // and dropped the rest, losing parts of uploads.
+        &b"AT+CIPRECVBUF=0,9216\r\n"[..],
         &b"AT+CIPSERVERMAXCONN=1\r\n"[..],
         &b"AT+CIPSERVER=1,80,\"TCP\",0,0\r\n"[..],
     ] {
@@ -340,7 +476,12 @@ fn parse_ipd(event: &[u8]) -> Option<(usize, usize)> {
     Some((link_id, length))
 }
 
+/// Reads up to `length` bytes of received socket data into `output` and returns how many were read.
+///
+/// The reply is `+CIPRECVDATA:<len>,<data>` followed by `OK`. The data is binary, so it is located by its announced
+/// length instead of searching for `OK` or `ERROR`, which may appear inside it.
 async fn receive_data(module: &mut St67Spi<'_>, link_id: usize, length: usize, output: &mut [u8]) -> Result<usize, Error> {
+    const PREFIX: &[u8] = b"+CIPRECVDATA:";
     let mut command = [0u8; 32];
     let mut command_len = append_text(&mut command, 0, b"AT+CIPRECVDATA=");
     command_len = append_decimal(&mut command, command_len, link_id);
@@ -349,25 +490,69 @@ async fn receive_data(module: &mut St67Spi<'_>, link_id: usize, length: usize, o
     command_len = append_text(&mut command, command_len, b"\r\n");
 
     let mut response = [0u8; BUFFER_SIZE];
-    let response_len = send_command(
-        module,
-        &command[..command_len],
-        b"\r\nOK\r\n",
-        &mut response,
-        Duration::from_secs(3),
-    )
-    .await?;
-    let response = &response[..response_len];
-    let prefix = find(response, b"+CIPRECVDATA:").ok_or(Error::InvalidResponse)?;
-    let rest = &response[prefix + 13..];
-    let comma = find(rest, b",").ok_or(Error::InvalidResponse)?;
-    let actual_len = parse_decimal(&rest[..comma]).ok_or(Error::InvalidResponse)?;
-    if actual_len > length || actual_len > output.len() {
-        return Err(Error::InvalidResponse);
+    let mut poll_buffer = [0u8; BUFFER_SIZE];
+    let exchange = module
+        .exchange(st67_spi::AT_TRAFFIC_TYPE, &command[..command_len], &mut response)
+        .await
+        .map_err(|_| Error::Transport)?;
+    if exchange.response_type != st67_spi::AT_TRAFFIC_TYPE || !exchange.tx_accepted {
+        #[cfg(feature = "defmt")]
+        defmt::warn!(
+            "AT+CIPRECVDATA not accepted (type {}, accepted {})",
+            exchange.response_type,
+            exchange.tx_accepted
+        );
+        return Err(Error::Command);
     }
-    let data = &rest[comma + 1..comma + 1 + actual_len];
-    output[..actual_len].copy_from_slice(data);
-    Ok(actual_len)
+    let mut len = exchange.response_len;
+    let deadline = embassy_time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let received = &response[..len];
+        match find(received, PREFIX) {
+            Some(prefix) => {
+                let rest = &received[prefix + PREFIX.len()..];
+                if let Some(comma) = find(rest, b",") {
+                    let actual_len = parse_decimal(&rest[..comma]).ok_or(Error::InvalidResponse)?;
+                    if actual_len > length || actual_len > output.len() {
+                        return Err(Error::InvalidResponse);
+                    }
+                    let data = &rest[comma + 1..];
+                    if data.len() >= actual_len && contains(&data[actual_len..], b"OK\r\n") {
+                        output[..actual_len].copy_from_slice(&data[..actual_len]);
+                        return Ok(actual_len);
+                    }
+                }
+            }
+            None if contains(received, b"ERROR\r\n") => {
+                #[cfg(feature = "defmt")]
+                defmt::warn!(
+                    "AT+CIPRECVDATA={},{} failed: {}",
+                    link_id,
+                    length,
+                    core::str::from_utf8(&received[..received.len().min(120)]).unwrap_or("<binary>")
+                );
+                return Err(Error::Command);
+            }
+            None => {}
+        }
+        if embassy_time::Instant::now() >= deadline {
+            return Err(Error::Timeout);
+        }
+        if !module.is_ready() {
+            Timer::after_millis(1).await;
+            continue;
+        }
+        let exchange = match module.exchange(st67_spi::AT_TRAFFIC_TYPE, &[], &mut poll_buffer).await {
+            Ok(exchange) => exchange,
+            Err(st67_spi::Error::NotReady) => continue,
+            Err(_) => return Err(Error::Transport),
+        };
+        if len + exchange.response_len > response.len() {
+            return Err(Error::InvalidResponse);
+        }
+        response[len..len + exchange.response_len].copy_from_slice(&poll_buffer[..exchange.response_len]);
+        len += exchange.response_len;
+    }
 }
 
 fn complete_request(request: &[u8]) -> Option<usize> {
@@ -402,6 +587,7 @@ fn header_content_length(header: &[u8]) -> Option<usize> {
 
 fn handle_request(
     request: &[u8],
+    body: RequestBodyRef<'_>,
     response: &mut [u8],
     sd_ctx: &mut sd_card::SdContext<'_>,
     display: &mut Display<'_>,
@@ -422,6 +608,9 @@ fn handle_request(
     if method == b"GET" && (path == b"/" || path == b"/index.html") {
         return http_static_response(response, b"200 OK", b"text/html; charset=utf-8", INDEX_HTML);
     }
+    if method == b"GET" && path == b"/upload" {
+        return http_static_response(response, b"200 OK", b"text/html; charset=utf-8", UPLOAD_HTML);
+    }
     if method == b"GET" && path == b"/api/albums" {
         let mut body = [0u8; BUFFER_SIZE];
         let mut body_len = append_text(&mut body, 0, b"{\"albums\":[");
@@ -436,6 +625,35 @@ fn handle_request(
         });
         body_len = append_text(&mut body, body_len, b"]}");
         return http_response(response, b"200 OK", b"application/json", &body[..body_len]);
+    }
+    if method == b"POST" && path == b"/api/albums" {
+        let RequestBodyRef::Small(body) = body else {
+            return http_response(response, b"413 Content Too Large", b"text/plain", b"too large");
+        };
+        return create_album(response, sd_ctx, body);
+    }
+    if method == b"POST" && path.starts_with(b"/api/albums/") {
+        let mut album_buffer = [0u8; NAME_SIZE];
+        let album = match percent_decode(&path[b"/api/albums/".len()..], &mut album_buffer) {
+            Some(album) if is_valid_name(album) => album,
+            _ => return http_response(response, b"400 Bad Request", b"application/json", br#"{"status":"bad_request"}"#),
+        };
+        let png_len = match body {
+            RequestBodyRef::Small(body) => {
+                image::png_buffer_mut()[..body.len()].copy_from_slice(body);
+                body.len()
+            }
+            RequestBodyRef::Large(len) => len,
+            RequestBodyRef::TooLarge => {
+                return http_response(
+                    response,
+                    b"413 Content Too Large",
+                    b"application/json",
+                    br#"{"status":"too_large"}"#,
+                );
+            }
+        };
+        return upload_image(response, sd_ctx, album, png_len);
     }
     if method == b"GET" && path.starts_with(b"/api/albums/") {
         // Split before decoding so that an encoded `%2F` cannot act as a separator.
@@ -492,8 +710,9 @@ fn handle_request(
         if method != b"PUT" {
             return http_response(response, b"405 Method Not Allowed", b"text/plain", b"method not allowed");
         }
-        let body_start = find(request, b"\r\n\r\n").map(|index| index + 4).unwrap_or(request.len());
-        let body = &request[body_start..];
+        let RequestBodyRef::Small(body) = body else {
+            return http_response(response, b"413 Content Too Large", b"text/plain", b"too large");
+        };
         #[cfg(feature = "defmt")]
         defmt::info!("ST67 display body: {}", core::str::from_utf8(body).unwrap_or("?"));
         let mut album_buffer = [0u8; NAME_SIZE];
@@ -531,9 +750,11 @@ fn handle_request(
         if method != b"PUT" {
             return http_response(response, b"405 Method Not Allowed", b"text/plain", b"method not allowed");
         }
-        let body_start = find(request, b"\r\n\r\n").map(|index| index + 4).unwrap_or(request.len());
+        let RequestBodyRef::Small(body) = body else {
+            return http_response(response, b"413 Content Too Large", b"text/plain", b"too large");
+        };
         let mut settings = player.settings;
-        if settings.update_from_json(&request[body_start..]).is_none() {
+        if settings.update_from_json(body).is_none() {
             return http_response(response, b"400 Bad Request", b"application/json", br#"{"status":"bad_request"}"#);
         }
         player.settings = settings;
@@ -553,6 +774,99 @@ fn handle_request(
         };
     }
     http_response(response, b"404 Not Found", b"text/plain", b"not found")
+}
+
+/// Handles `POST /api/albums` with `{"name": "..."}`.
+fn create_album(response: &mut [u8], sd_ctx: &mut sd_card::SdContext<'_>, body: &[u8]) -> Reply {
+    let mut name_buffer = [0u8; 16];
+    let mut name_len = None;
+    let parsed = json::Reader::new(body).object(|key, reader| {
+        match key {
+            b"name" => name_len = Some(reader.string(&mut name_buffer)?),
+            _ => reader.skip_value()?,
+        }
+        Some(())
+    });
+    let name = match (parsed, name_len) {
+        (Some(()), Some(len)) if len <= name_buffer.len() && is_new_album_name(&name_buffer[..len]) => &name_buffer[..len],
+        _ => return http_response(response, b"400 Bad Request", b"application/json", br#"{"status":"bad_request"}"#),
+    };
+    let Ok(name) = core::str::from_utf8(name) else {
+        return http_response(response, b"400 Bad Request", b"application/json", br#"{"status":"bad_request"}"#);
+    };
+    match sd_card::create_album(sd_ctx, name) {
+        Ok(()) => http_response(response, b"201 Created", b"application/json", br#"{"status":"ok"}"#),
+        Err(sd_card::Error::AlreadyExists) => http_response(response, b"409 Conflict", b"application/json", br#"{"status":"exists"}"#),
+        Err(_) => http_response(
+            response,
+            b"500 Internal Server Error",
+            b"application/json",
+            br#"{"status":"not_saved"}"#,
+        ),
+    }
+}
+
+/// Album names that can be created: 1 to 8 lower-case letters, digits, `_` or `-`.
+/// The SD card library can only create 8.3 names; they are listed in lower case.
+fn is_new_album_name(name: &[u8]) -> bool {
+    (1..=8).contains(&name.len())
+        && name
+            .iter()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-'))
+}
+
+/// Handles `POST /api/albums/<album>` with a PNG in the first `png_len` bytes of the PNG buffer.
+fn upload_image(response: &mut [u8], sd_ctx: &mut sd_card::SdContext<'_>, album: &str, png_len: usize) -> Reply {
+    if image::validate_png_buffer(png_len).is_err() {
+        return http_response(response, b"400 Bad Request", b"application/json", br#"{"status":"invalid_image"}"#);
+    }
+    let mut name_buffer = [0u8; 12];
+    let Some(name) = next_upload_name(sd_ctx, album, &mut name_buffer) else {
+        return http_response(response, b"404 Not Found", b"application/json", br#"{"status":"not_found"}"#);
+    };
+    match sd_card::create_album_file(sd_ctx, album, name, image::png_buffer(png_len)) {
+        Ok(()) => {
+            let mut body = [0u8; 64];
+            let mut body_len = append_text(&mut body, 0, br#"{"status":"ok","image":"#);
+            body_len = append_json_string(&mut body, body_len, name.as_bytes());
+            body_len = append_byte(&mut body, body_len, b'}');
+            http_response(response, b"201 Created", b"application/json", &body[..body_len])
+        }
+        Err(_) => http_response(
+            response,
+            b"500 Internal Server Error",
+            b"application/json",
+            br#"{"status":"not_saved"}"#,
+        ),
+    }
+}
+
+/// Picks the name for an uploaded image: `img_NNNN.png` with one more than the highest number at the end of any
+/// image name in the album, starting at `img_0001.png`.
+/// Only 8.3 names can be created, so the prefix is short. Returns `None` if the album does not exist or the numbers
+/// are used up.
+fn next_upload_name<'a>(sd_ctx: &mut sd_card::SdContext<'_>, album: &str, output: &'a mut [u8; 12]) -> Option<&'a str> {
+    let mut highest = 0usize;
+    sd_card::list_images(sd_ctx, album, |name| {
+        // Listed images end with `.png`.
+        let stem = &name.as_bytes()[..name.len() - b".png".len()];
+        let digits = stem.iter().rev().take_while(|byte| byte.is_ascii_digit()).count();
+        if let Some(number) = parse_decimal(&stem[stem.len() - digits..]) {
+            highest = highest.max(number);
+        }
+        ControlFlow::<()>::Continue(())
+    })
+    .ok()?;
+    let number = highest + 1;
+    if number > 9999 {
+        return None;
+    }
+    let mut len = append_text(output, 0, b"img_");
+    for divisor in [1000, 100, 10, 1] {
+        len = append_byte(output, len, b'0' + (number / divisor % 10) as u8);
+    }
+    len = append_text(output, len, b".png");
+    core::str::from_utf8(&output[..len]).ok()
 }
 
 fn is_png_name(name: &str) -> bool {

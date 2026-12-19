@@ -73,7 +73,7 @@ async fn main(_spawner: Spawner) {
         }
     };
 
-    match image::load(&mut sd_ctx, "album_01", "image_0001.png", &mut panel_top, &mut panel_bottom) {
+    match image::load(&mut sd_ctx, "album_01", "img_0001.png", &mut panel_top, &mut panel_bottom) {
         Ok(png_len) => {
             #[cfg(feature = "defmt")]
             defmt::info!("Loaded and decoded {}-byte PNG from SD card", png_len);
