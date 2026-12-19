@@ -1,5 +1,3 @@
-use embassy_stm32::{Peri, peripherals};
-
 use super::{hub75, sd_card};
 use hub75::{HEIGHT, Panel, Rgb, WIDTH};
 
@@ -36,11 +34,7 @@ fn album_path<'a>(album: &str, file: &str, buffer: &'a mut [u8]) -> Result<&'a s
 }
 
 pub fn load(
-    spi: Peri<'_, peripherals::SPI2>,
-    sck: Peri<'_, peripherals::PB13>,
-    mosi: Peri<'_, peripherals::PB15>,
-    miso: Peri<'_, peripherals::PB14>,
-    cs: Peri<'_, peripherals::PB11>,
+    sd_pins: sd_card::SdPins<'_>,
     album: &str,
     file: &str,
     panel_top: &mut Panel,
@@ -50,7 +44,7 @@ pub fn load(
     let mut path = [0u8; 128];
     let path = album_path(album, file, &mut path)?;
 
-    let png_len = sd_card::read_file(spi, sck, mosi, miso, cs, path, &mut png_bytes).map_err(Error::SdCard)?;
+    let png_len = sd_card::read_file(sd_pins, path, &mut png_bytes).map_err(Error::SdCard)?;
 
     let header = minipng::decode_png_header(&png_bytes[..png_len]).map_err(|_| Error::InvalidPng)?;
     if header.width() as usize != WIDTH || header.height() as usize != DISPLAY_HEIGHT {

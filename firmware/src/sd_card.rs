@@ -21,6 +21,14 @@ pub enum Error {
     TooLarge,
 }
 
+pub struct SdPins<'d> {
+    pub spi: Peri<'d, peripherals::SPI2>,
+    pub sck: Peri<'d, peripherals::PB13>,
+    pub mosi: Peri<'d, peripherals::PB15>,
+    pub miso: Peri<'d, peripherals::PB14>,
+    pub cs: Peri<'d, peripherals::PB11>,
+}
+
 #[derive(Debug)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 enum SdSpiError {
@@ -81,15 +89,7 @@ impl TimeSource for FixedClock {
     }
 }
 
-pub fn read_file(
-    spi: Peri<'_, peripherals::SPI2>,
-    sck: Peri<'_, peripherals::PB13>,
-    mosi: Peri<'_, peripherals::PB15>,
-    miso: Peri<'_, peripherals::PB14>,
-    cs: Peri<'_, peripherals::PB11>,
-    path: &str,
-    output: &mut [u8],
-) -> Result<usize, Error> {
+pub fn read_file(pins: SdPins<'_>, path: &str, output: &mut [u8]) -> Result<usize, Error> {
     let mut config = Config::default();
     config.mode = Mode {
         polarity: Polarity::IdleLow,
@@ -99,13 +99,15 @@ pub fn read_file(
     config.frequency = Hertz(400_000);
     config.miso_pull = Pull::Up;
 
-    let spi = Spi::new_blocking(spi, sck, mosi, miso, config);
-    let mut cs = Output::new(cs, Level::High, Speed::VeryHigh);
+    let spi = Spi::new_blocking(pins.spi, pins.sck, pins.mosi, pins.miso, config);
+    let mut cs = Output::new(pins.cs, Level::High, Speed::VeryHigh);
     cs.set_high();
 
     let device = SdSpiDevice { spi, cs };
-    let mut acquire_options = AcquireOpts::default();
-    acquire_options.use_crc = false;
+    let acquire_options = AcquireOpts {
+        use_crc: false,
+        ..Default::default()
+    };
     let card = SdCard::new_with_options(device, BlockingDelay, acquire_options);
 
     card.num_bytes().map_err(|_| Error::Card)?;

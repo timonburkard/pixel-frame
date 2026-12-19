@@ -31,11 +31,13 @@ async fn main(_spawner: Spawner) {
     let mut panel_bottom = hub75::Panel::new();
 
     match image::load(
-        peripherals.SPI2,
-        peripherals.PB13,
-        peripherals.PB15,
-        peripherals.PB14,
-        peripherals.PB11,
+        sd_card::SdPins {
+            spi: peripherals.SPI2,
+            sck: peripherals.PB13,
+            mosi: peripherals.PB15,
+            miso: peripherals.PB14,
+            cs: peripherals.PB11,
+        },
         "album-01",
         "image_0002.png",
         &mut panel_top,
