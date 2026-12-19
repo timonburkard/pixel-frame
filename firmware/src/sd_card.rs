@@ -12,6 +12,9 @@ use embedded_sdmmc::{
     LfnBuffer, Mode as SdMode, RawVolume, SdCard, ShortFileName, TimeSource, Timestamp, VolumeIdx, VolumeManager, sdcard::spi::AcquireOpts,
 };
 
+/// Directory with one subdirectory per album. Like all names the frame creates, it is an upper-case 8.3 name.
+pub const ALBUMS_DIRECTORY: &str = "ALBUMS";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Error {
@@ -153,7 +156,7 @@ pub fn read_file(ctx: &mut SdContext<'_>, path: &str, output: &mut [u8]) -> Resu
         .iterate_dir_lfn(&mut lfn, |entry, long_name| {
             let mut short_name = [0u8; 12];
             if long_name == Some(filename)
-                || short_name_lowercase(&entry.name, &mut short_name).is_some_and(|name| name.eq_ignore_ascii_case(filename))
+                || format_short_name(&entry.name, &mut short_name).is_some_and(|name| name.eq_ignore_ascii_case(filename))
             {
                 matched_name = Some(entry.name);
                 ControlFlow::Break(())
@@ -231,7 +234,7 @@ where
         .open_root_dir(ctx.volume)
         .map_err(|_| Error::Volume)?
         .to_directory(&ctx.volume_mgr);
-    let albums = root.open_dir("albums").map_err(|_| Error::File)?;
+    let albums = root.open_dir(ALBUMS_DIRECTORY).map_err(|_| Error::File)?;
     let mut lfn_storage = [0u8; 256];
     let mut lfn = LfnBuffer::new(&mut lfn_storage);
 
@@ -247,9 +250,6 @@ where
                     let mut short_name = [0u8; 13];
                     if base.len() <= short_name.len() {
                         short_name[..base.len()].copy_from_slice(base);
-                        for byte in &mut short_name[..base.len()] {
-                            *byte = byte.to_ascii_lowercase();
-                        }
                         if let Ok(name) = core::str::from_utf8(&short_name[..base.len()])
                             && name != "."
                             && name != ".."
@@ -273,7 +273,7 @@ where
         .open_root_dir(ctx.volume)
         .map_err(|_| Error::Volume)?
         .to_directory(&ctx.volume_mgr);
-    let albums = root.open_dir("albums").map_err(|_| Error::File)?;
+    let albums = root.open_dir(ALBUMS_DIRECTORY).map_err(|_| Error::File)?;
     let album_dir = albums.open_dir(album).map_err(|_| Error::File)?;
     let mut lfn_storage = [0u8; 256];
     let mut lfn = LfnBuffer::new(&mut lfn_storage);
@@ -283,7 +283,7 @@ where
             let mut short_name = [0u8; 12];
             // Files created by the frame only have an 8.3 name.
             if !entry.attributes.is_directory()
-                && let Some(name) = long_name.or_else(|| short_name_lowercase(&entry.name, &mut short_name))
+                && let Some(name) = long_name.or_else(|| format_short_name(&entry.name, &mut short_name))
             {
                 let bytes = name.as_bytes();
                 if bytes.len() >= 4 {
@@ -302,8 +302,8 @@ where
         .map_err(|_| Error::File)
 }
 
-/// Formats an 8.3 name in lower case, e.g. `img_0001.png`, as listed for entries without a long name.
-fn short_name_lowercase<'a>(name: &ShortFileName, output: &'a mut [u8; 12]) -> Option<&'a str> {
+/// Formats an 8.3 name as stored (upper case), e.g. `IMG_0001.PNG`, as listed for entries without a long name.
+fn format_short_name<'a>(name: &ShortFileName, output: &'a mut [u8; 12]) -> Option<&'a str> {
     let (base, extension) = (name.base_name(), name.extension());
     let mut len = base.len();
     output[..len].copy_from_slice(base);
@@ -312,32 +312,31 @@ fn short_name_lowercase<'a>(name: &ShortFileName, output: &'a mut [u8; 12]) -> O
         output[len + 1..len + 1 + extension.len()].copy_from_slice(extension);
         len += 1 + extension.len();
     }
-    output[..len].make_ascii_lowercase();
     core::str::from_utf8(&output[..len]).ok()
 }
 
-/// Creates the album directory `albums/<name>`. `name` must be a valid 8.3 name.
+/// Creates the album directory `ALBUMS/<name>`. `name` must be a valid 8.3 name.
 pub fn create_album(ctx: &mut SdContext<'_>, name: &str) -> Result<(), Error> {
     let root = ctx
         .volume_mgr
         .open_root_dir(ctx.volume)
         .map_err(|_| Error::Volume)?
         .to_directory(&ctx.volume_mgr);
-    let albums = root.open_dir("albums").map_err(|_| Error::File)?;
+    let albums = root.open_dir(ALBUMS_DIRECTORY).map_err(|_| Error::File)?;
     albums.make_dir_in_dir(name).map_err(|error| match error {
         embedded_sdmmc::Error::DirAlreadyExists | embedded_sdmmc::Error::FileAlreadyExists => Error::AlreadyExists,
         _ => Error::File,
     })
 }
 
-/// Creates the file `albums/<album>/<name>` with `data`; fails if it exists. `name` must be a valid 8.3 name.
+/// Creates the file `ALBUMS/<album>/<name>` with `data`; fails if it exists. `name` must be a valid 8.3 name.
 pub fn create_album_file(ctx: &mut SdContext<'_>, album: &str, name: &str, data: &[u8]) -> Result<(), Error> {
     let root = ctx
         .volume_mgr
         .open_root_dir(ctx.volume)
         .map_err(|_| Error::Volume)?
         .to_directory(&ctx.volume_mgr);
-    let albums = root.open_dir("albums").map_err(|_| Error::File)?;
+    let albums = root.open_dir(ALBUMS_DIRECTORY).map_err(|_| Error::File)?;
     let album_dir = albums.open_dir(album).map_err(|_| Error::File)?;
     let file = album_dir
         .open_file_in_dir(name, SdMode::ReadWriteCreate)

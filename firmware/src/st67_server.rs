@@ -172,7 +172,7 @@ pub async fn serve(
         hub75_top,
         hub75_bottom,
     };
-    let mut selection = Selection::new(b"album_01", b"img_0001.png");
+    let mut selection = Selection::new(b"ALBUM_01", b"IMG_0001.PNG");
     let mut player = playback::Player::new(playback::Settings::load(sd_ctx));
     let mut large_body: Option<LargeBody> = None;
     // Link of the request being received, and when its data was last read.
@@ -806,13 +806,13 @@ fn create_album(response: &mut [u8], sd_ctx: &mut sd_card::SdContext<'_>, body: 
     }
 }
 
-/// Album names that can be created: 1 to 8 lower-case letters, digits, `_` or `-`.
-/// The SD card library can only create 8.3 names; they are listed in lower case.
+/// Album names that can be created: 1 to 8 upper-case letters, digits, `_` or `-`.
+/// The SD card library can only create 8.3 names, which are stored in upper case.
 fn is_new_album_name(name: &[u8]) -> bool {
     (1..=8).contains(&name.len())
         && name
             .iter()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-'))
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || matches!(byte, b'_' | b'-'))
 }
 
 /// Handles `POST /api/albums/<album>` with a PNG in the first `png_len` bytes of the PNG buffer.
@@ -841,8 +841,8 @@ fn upload_image(response: &mut [u8], sd_ctx: &mut sd_card::SdContext<'_>, album:
     }
 }
 
-/// Picks the name for an uploaded image: `img_NNNN.png` with one more than the highest number at the end of any
-/// image name in the album, starting at `img_0001.png`.
+/// Picks the name for an uploaded image: `IMG_NNNN.PNG` with one more than the highest number at the end of any
+/// image name in the album, starting at `IMG_0001.PNG`.
 /// Only 8.3 names can be created, so the prefix is short. Returns `None` if the album does not exist or the numbers
 /// are used up.
 fn next_upload_name<'a>(sd_ctx: &mut sd_card::SdContext<'_>, album: &str, output: &'a mut [u8; 12]) -> Option<&'a str> {
@@ -861,11 +861,11 @@ fn next_upload_name<'a>(sd_ctx: &mut sd_card::SdContext<'_>, album: &str, output
     if number > 9999 {
         return None;
     }
-    let mut len = append_text(output, 0, b"img_");
+    let mut len = append_text(output, 0, b"IMG_");
     for divisor in [1000, 100, 10, 1] {
         len = append_byte(output, len, b'0' + (number / divisor % 10) as u8);
     }
-    len = append_text(output, len, b".png");
+    len = append_text(output, len, b".PNG");
     core::str::from_utf8(&output[..len]).ok()
 }
 

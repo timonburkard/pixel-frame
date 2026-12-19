@@ -47,7 +47,7 @@
     <h2>New album</h2>
     <p>
         <!-- The frame can only create 8.3 names: up to 8 characters. -->
-        <input id="name" placeholder="name" maxlength="8" pattern="[a-z0-9_\-]{1,8}" title="1 to 8 characters: a-z, 0-9, _ or -">
+        <input id="name" placeholder="NAME" maxlength="8" pattern="[A-Z0-9_\-]{1,8}" title="1 to 8 characters: A-Z, 0-9, _ or -">
         <button id="create">Create</button>
     </p>
     <hr>
@@ -132,12 +132,12 @@
             return new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
         }
 
-        nameInput.oninput = () => { nameInput.value = nameInput.value.toLowerCase(); };
+        nameInput.oninput = () => { nameInput.value = nameInput.value.toUpperCase(); };
 
         document.getElementById('create').onclick = async () => {
             const name = nameInput.value;
             if (!nameInput.checkValidity() || !name) {
-                result.textContent = 'Album names have 1 to 8 characters: a-z, 0-9, _ or -';
+                result.textContent = 'Album names have 1 to 8 characters: A-Z, 0-9, _ or -';
                 return;
             }
             const response = await request('/api/albums', {

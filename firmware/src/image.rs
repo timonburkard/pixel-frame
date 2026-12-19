@@ -1,8 +1,8 @@
 use super::{hub75, sd_card};
 use hub75::{HEIGHT, Panel, Rgb, WIDTH};
+use sd_card::ALBUMS_DIRECTORY;
 
 const DISPLAY_HEIGHT: usize = HEIGHT * 2;
-const ALBUMS_DIRECTORY: &str = "albums";
 const PNG_BUFFER_SIZE: usize = 64 * 1024;
 /// Largest PNG file that can be displayed or uploaded.
 pub const MAX_PNG_SIZE: usize = PNG_BUFFER_SIZE;

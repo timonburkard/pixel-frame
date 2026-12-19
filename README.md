@@ -29,7 +29,7 @@ Then open `http://pixel-frame/`. This only works on that computer, and requires 
 The SD card is structured like this:
 
 ```text
-/albums/<album>/<image>.png
+/ALBUMS/<ALBUM>/<IMAGE>.PNG
 /SETTINGS.TXT
 ```
 
@@ -38,7 +38,7 @@ Available API endpoints:
 | Method | Endpoint                      | Description                                        |
 | ------ | ----------------------------- | -------------------------------------------------- |
 | `GET`  | `/api/albums`                 | Lists album directories                            |
-| `POST` | `/api/albums`                 | Creates an album: `{"name": "holiday"}`            |
+| `POST` | `/api/albums`                 | Creates an album: `{"name": "HOLIDAY"}`            |
 | `GET`  | `/api/albums/<album>`         | Lists PNG images in an album (URL-encoded)         |
 | `POST` | `/api/albums/<album>`         | Uploads a PNG image into an album                  |
 | `GET`  | `/api/albums/<album>/<image>` | Returns a PNG image file (URL-encoded)             |
@@ -49,21 +49,21 @@ Available API endpoints:
 
 New albums and images can be added on the upload page, `http://<frame-ip>/upload`. The browser crops each image to a square in the middle and scales it to 128 x 128 pixels before uploading it.
 
-The SD card library can only create 8.3 file names, which shapes both endpoints:
+The SD card library can only create 8.3 file names, which are stored in upper case. All names on the SD card use this form, and the API lists them as stored; lookups ignore case. This shapes both endpoints:
 
-- **Albums** (`POST /api/albums`): names have 1 to 8 characters (`a-z`, `0-9`, `_`, `-`). It returns `201`, `409` if the album exists, or `400` for invalid names.
-- **Images** (`POST /api/albums/<album>`, body: the PNG file): the image must be a 128 x 128 PNG of at most 64 KB. The frame names it `img_NNNN.png`, continuing after the highest number at the end of any image name in the album, and returns `201` with `{"status":"ok","image":"img_0001.png"}`. It returns `400` for invalid images, `404` if the album does not exist, and `413` for files that are too large.
+- **Albums** (`POST /api/albums`): names have 1 to 8 characters (`A-Z`, `0-9`, `_`, `-`). It returns `201`, `409` if the album exists, or `400` for invalid names.
+- **Images** (`POST /api/albums/<album>`, body: the PNG file): the image must be a 128 x 128 PNG of at most 64 KB. The frame names it `IMG_NNNN.PNG`, continuing after the highest number at the end of any image name in the album, and returns `201` with `{"status":"ok","image":"IMG_0001.PNG"}`. It returns `400` for invalid images, `404` if the album does not exist, and `413` for files that are too large.
 
 Example display request (`PUT /api/display`, same shape as the `GET` response):
 
 ```json
 {
-  "album": "album_01",
-  "image": "img_0001.png"
+  "album": "ALBUM_01",
+  "image": "IMG_0001.PNG"
 }
 ```
 
-`image` is optional; without it, the album's first image is shown (a random one in `random` playback). Images are ordered by name, case-insensitively and with numbers compared by value (`img_2.png` before `img_10.png`).
+`image` is optional; without it, the album's first image is shown (a random one in `random` playback). Images are ordered by name, case-insensitively and with numbers compared by value (`IMG_2.PNG` before `IMG_10.PNG`).
 
 Example settings request (`PUT /api/settings`, same shape as the `GET` response):
 
