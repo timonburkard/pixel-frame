@@ -181,6 +181,43 @@ pub fn read_file(ctx: &mut SdContext<'_>, path: &str, output: &mut [u8]) -> Resu
     Ok(total)
 }
 
+/// Reads a file in the root directory by its 8.3 short name, e.g. `SETTINGS.TXT`.
+pub fn read_root_file(ctx: &mut SdContext<'_>, short_name: &str, output: &mut [u8]) -> Result<usize, Error> {
+    let root = ctx
+        .volume_mgr
+        .open_root_dir(ctx.volume)
+        .map_err(|_| Error::Volume)?
+        .to_directory(&ctx.volume_mgr);
+    let file = root.open_file_in_dir(short_name, SdMode::ReadOnly).map_err(|_| Error::File)?;
+    let mut total = 0;
+    loop {
+        let read = file.read(&mut output[total..]).map_err(|_| Error::File)?;
+        if read == 0 {
+            break;
+        }
+        total += read;
+        if total == output.len() && !file.is_eof() {
+            return Err(Error::TooLarge);
+        }
+    }
+    Ok(total)
+}
+
+/// Creates or replaces a file in the root directory, named by its 8.3 short name.
+pub fn write_root_file(ctx: &mut SdContext<'_>, short_name: &str, data: &[u8]) -> Result<(), Error> {
+    let root = ctx
+        .volume_mgr
+        .open_root_dir(ctx.volume)
+        .map_err(|_| Error::Volume)?
+        .to_directory(&ctx.volume_mgr);
+    let file = root
+        .open_file_in_dir(short_name, SdMode::ReadWriteCreateOrTruncate)
+        .map_err(|_| Error::File)?;
+    file.write(data).map_err(|_| Error::File)?;
+    // Closing updates the directory entry with the new size; dropping would ignore errors.
+    file.close().map_err(|_| Error::File)
+}
+
 pub fn list_albums<F>(ctx: &mut SdContext<'_>, mut callback: F) -> Result<(), Error>
 where
     F: FnMut(&str) -> ControlFlow<()>,

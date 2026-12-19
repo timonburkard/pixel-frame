@@ -26,10 +26,11 @@ If the name does not resolve, map it manually in the hosts file of your computer
 
 Then open `http://pixel-frame/`. This only works on that computer, and requires the fixed IP from the DHCP reservation.
 
-Images are read from the SD card using this structure:
+The SD card is structured like this:
 
 ```text
 /albums/<album>/<image>.png
+/SETTINGS.TXT
 ```
 
 Available API endpoints:
@@ -40,6 +41,8 @@ Available API endpoints:
 | `GET`  | `/api/albums/<album>` | Lists PNG images in an album (URL-encoded)         |
 | `GET`  | `/api/display`        | Returns the currently displayed album/image        |
 | `PUT`  | `/api/display`        | Displays an album, starting at an (optional) image |
+| `GET`  | `/api/settings`       | Returns the playback settings                      |
+| `PUT`  | `/api/settings`       | Changes and saves the playback settings            |
 
 Example display request (`PUT /api/display`, same shape as the `GET` response):
 
@@ -50,9 +53,25 @@ Example display request (`PUT /api/display`, same shape as the `GET` response):
 }
 ```
 
-`image` is optional; without it, the album's first image is shown. Images are ordered by name, case-insensitively and with numbers compared by value (`image_2.png` before `image_10.png`).
+`image` is optional; without it, the album's first image is shown (a random one in `random` playback). Images are ordered by name, case-insensitively and with numbers compared by value (`image_2.png` before `image_10.png`).
 
-The frame then plays the album: every 5 seconds it shows the next image and starts over after the last one. Images that fail to load are skipped. Each display request restarts the 5 seconds. Playback and interval are fixed for now.
+Example settings request (`PUT /api/settings`, same shape as the `GET` response):
+
+```json
+{
+  "playback": "sequential",
+  "interval": 5
+}
+```
+
+| Setting    | Values                                                                                                                                         |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `playback` | `off`: keep the current image; `sequential`: next image by name, starting over after the last one; `random`: a random other image of the album |
+| `interval` | Seconds per image, `2` to `86400`                                                                                                              |
+
+Both members are optional in a request; omitted ones keep their value. Changes apply immediately, and each display request restarts the interval. Images that fail to load are skipped.
+
+The settings are saved in `SETTINGS.TXT` in the SD card's root directory (same JSON format) and loaded at startup. If the file is missing or invalid, `sequential` with `5` seconds is used.
 
 ## Documentation
 

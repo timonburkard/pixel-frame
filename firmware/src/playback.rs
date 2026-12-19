@@ -1,27 +1,188 @@
-use core::{cmp::Ordering, ops::ControlFlow};
+use core::{cmp::Ordering, fmt::Write, ops::ControlFlow};
 
-use embassy_time::Duration;
+use embassy_time::{Duration, Instant};
 
-use super::sd_card;
+use super::{json, sd_card};
+
+/// Settings file in the SD card's root directory. Only 8.3 names can be created.
+const SETTINGS_FILE: &str = "SETTINGS.TXT";
+// Loading an image takes about a second.
+const MIN_INTERVAL_SECS: u64 = 1;
+const MAX_INTERVAL_SECS: u64 = 24 * 60 * 60;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(dead_code, reason = "selectable once settings are configurable")]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Playback {
     /// Keep showing the current image.
     Off,
     /// Show the album's images one after another in name order, starting over after the last one.
     Sequential,
+    /// Show a random image of the album, never the current one twice in a row.
+    Random,
 }
 
+impl Playback {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Sequential => "sequential",
+            Self::Random => "random",
+        }
+    }
+
+    fn from_name(name: &[u8]) -> Option<Self> {
+        match name {
+            b"off" => Some(Self::Off),
+            b"sequential" => Some(Self::Sequential),
+            b"random" => Some(Self::Random),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Settings {
     pub playback: Playback,
     pub interval: Duration,
 }
 
-pub const SETTINGS: Settings = Settings {
-    playback: Playback::Sequential,
-    interval: Duration::from_secs(5),
-};
+impl Settings {
+    /// Used when the settings file is missing or invalid.
+    pub const DEFAULT: Self = Self {
+        playback: Playback::Sequential,
+        interval: Duration::from_secs(5),
+    };
+
+    /// Applies the members of a JSON object like `{"playback":"random","interval":10}`; all members are optional
+    /// and unknown ones are ignored. Returns `None` and leaves the settings unchanged if anything is invalid.
+    pub fn update_from_json(&mut self, body: &[u8]) -> Option<()> {
+        let mut updated = *self;
+        json::Reader::new(body).object(|key, reader| {
+            match key {
+                b"playback" => {
+                    let mut name = [0u8; 16];
+                    let len = reader.string(&mut name)?;
+                    updated.playback = Playback::from_name(name.get(..len)?)?;
+                }
+                b"interval" => {
+                    let seconds = reader.unsigned()?;
+                    if !(MIN_INTERVAL_SECS..=MAX_INTERVAL_SECS).contains(&seconds) {
+                        return None;
+                    }
+                    updated.interval = Duration::from_secs(seconds);
+                }
+                _ => reader.skip_value()?,
+            }
+            Some(())
+        })?;
+        *self = updated;
+        Some(())
+    }
+
+    /// Writes the settings as JSON and returns its length; `pretty` adds line breaks and indentation.
+    pub fn write_json(&self, output: &mut [u8], pretty: bool) -> Option<usize> {
+        let mut writer = SliceWriter { output, len: 0 };
+        let (open, separator, close, space) = if pretty {
+            ("{\r\n    ", ",\r\n    ", "\r\n}\r\n", " ")
+        } else {
+            ("{", ",", "}", "")
+        };
+        write!(
+            writer,
+            "{open}\"playback\":{space}\"{}\"{separator}\"interval\":{space}{}{close}",
+            self.playback.name(),
+            self.interval.as_secs()
+        )
+        .ok()?;
+        Some(writer.len)
+    }
+
+    /// Loads the settings file, falling back to [`Settings::DEFAULT`] if it is missing or invalid.
+    pub fn load(sd_ctx: &mut sd_card::SdContext<'_>) -> Self {
+        let mut contents = [0u8; 256];
+        let mut settings = Self::DEFAULT;
+        match sd_card::read_root_file(sd_ctx, SETTINGS_FILE, &mut contents) {
+            Ok(len) => {
+                if settings.update_from_json(&contents[..len]).is_none() {
+                    #[cfg(feature = "defmt")]
+                    defmt::warn!("{} is invalid; using default settings", SETTINGS_FILE);
+                }
+            }
+            Err(_error) => {
+                #[cfg(feature = "defmt")]
+                defmt::warn!("{} could not be read ({}); using default settings", SETTINGS_FILE, _error);
+            }
+        }
+        #[cfg(feature = "defmt")]
+        defmt::info!("Playback {}, interval {} s", settings.playback, settings.interval.as_secs());
+        settings
+    }
+
+    pub fn save(&self, sd_ctx: &mut sd_card::SdContext<'_>) -> Result<(), sd_card::Error> {
+        let mut contents = [0u8; 128];
+        let len = self.write_json(&mut contents, true).ok_or(sd_card::Error::TooLarge)?;
+        sd_card::write_root_file(sd_ctx, SETTINGS_FILE, &contents[..len])
+    }
+}
+
+struct SliceWriter<'a> {
+    output: &'a mut [u8],
+    len: usize,
+}
+
+impl Write for SliceWriter<'_> {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        let end = self.len + text.len();
+        self.output
+            .get_mut(self.len..end)
+            .ok_or(core::fmt::Error)?
+            .copy_from_slice(text.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+/// Picks the images to show according to the settings.
+pub struct Player {
+    pub settings: Settings,
+    random_state: u32,
+}
+
+impl Player {
+    pub fn new(settings: Settings) -> Self {
+        Self {
+            settings,
+            random_state: 0x9e37_79b9,
+        }
+    }
+
+    /// Writes the name of the image to show after `current` into `output` and returns its length.
+    ///
+    /// In random mode this is a random image other than `current`; otherwise the next image in name order
+    /// (see [`next_image`]), which is the album's first image without `current`.
+    pub fn pick(&mut self, sd_ctx: &mut sd_card::SdContext<'_>, album: &str, current: Option<&[u8]>, output: &mut [u8]) -> Option<usize> {
+        match self.settings.playback {
+            Playback::Random => {
+                let random = self.next_random();
+                random_image(sd_ctx, album, current, random, output)
+            }
+            Playback::Off | Playback::Sequential => next_image(sd_ctx, album, current, output),
+        }
+    }
+
+    /// xorshift32, mixed with the current time so that the sequence differs between boots.
+    fn next_random(&mut self) -> u32 {
+        let mut state = self.random_state ^ Instant::now().as_ticks() as u32;
+        if state == 0 {
+            state = 0x9e37_79b9;
+        }
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        self.random_state = state;
+        state
+    }
+}
 
 /// Writes the name of the image that follows `after` in `album` into `output` and returns its length.
 ///
@@ -54,6 +215,42 @@ pub fn next_image(sd_ctx: &mut sd_card::SdContext<'_>, album: &str, after: Optio
         output[..len].copy_from_slice(&first[..len]);
         Some(len)
     })
+}
+
+/// Writes the name of a random image of `album` other than `exclude` into `output` and returns its length.
+///
+/// Names that do not fit into `output` are skipped. Returns `None` if there is no other (fitting) image.
+fn random_image(sd_ctx: &mut sd_card::SdContext<'_>, album: &str, exclude: Option<&[u8]>, random: u32, output: &mut [u8]) -> Option<usize> {
+    let capacity = output.len();
+    let is_candidate = |name: &[u8]| name.len() <= capacity && exclude != Some(name);
+    let mut count = 0usize;
+    sd_card::list_images(sd_ctx, album, |name| {
+        if is_candidate(name.as_bytes()) {
+            count += 1;
+        }
+        ControlFlow::<()>::Continue(())
+    })
+    .ok()?;
+    if count == 0 {
+        return None;
+    }
+    let mut remaining = random as usize % count;
+    let mut picked_len = None;
+    sd_card::list_images(sd_ctx, album, |name| {
+        let name = name.as_bytes();
+        if !is_candidate(name) {
+            return ControlFlow::Continue(());
+        }
+        if remaining == 0 {
+            output[..name.len()].copy_from_slice(name);
+            picked_len = Some(name.len());
+            return ControlFlow::Break(());
+        }
+        remaining -= 1;
+        ControlFlow::Continue(())
+    })
+    .ok()?;
+    picked_len
 }
 
 /// Natural order like the web page's sorting: case-insensitive, with digit runs compared by value,

@@ -3,22 +3,28 @@ use core::ops::ControlFlow;
 use embassy_time::{Duration, Instant, Timer};
 
 use super::{
-    hub75, image, playback, sd_card,
+    hub75, image, json, playback, sd_card,
     st67_spi::{self, St67Spi},
 };
 
 const BUFFER_SIZE: usize = 2048;
+// Holds the whole response including the index page.
+const RESPONSE_SIZE: usize = 4096;
 const SOCKET_CHUNK_SIZE: usize = 1200;
 const NAME_SIZE: usize = 128;
+// Bounds the work per request or playback step when images fail to load (random mode may repeat candidates).
+const MAX_LOAD_ATTEMPTS: usize = 16;
 // Sent in DHCP requests; at most 32 characters.
 const SET_HOSTNAME_COMMAND: &[u8] = b"AT+CWHOSTNAME=\"pixel-frame\"\r\n";
 
-const INDEX_HTML: &[u8] = br#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Pixel Frame</title><style>body{font-family:sans-serif;margin:2rem}select,button{font-size:1.1rem;padding:.5rem;margin:.25rem}pre{color:#555}</style></head><body><h1>Pixel Frame</h1><label>Album <select id="album"></select></label><label>Image <select id="image"></select></label><button id="display">Display</button><pre id="result"></pre><script>
+const INDEX_HTML: &[u8] = br#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Pixel Frame</title><style>body{font-family:sans-serif;margin:2rem}select,button{font-size:1.1rem;padding:.5rem;margin:.25rem}pre{color:#555}</style></head><body><h1>Pixel Frame</h1><label>Album <select id="album"></select></label><label>Image <select id="image"></select></label><button id="display">Display</button><p><label>Playback <select id="playback"><option>off</option><option>sequential</option><option>random</option></select></label><label>Interval (s) <input id="interval" type="number" min="2" max="86400" style="width:5rem"></label><button id="save">Save</button></p><pre id="result"></pre><script>
 const byName=(a,b)=>a.localeCompare(b,undefined,{numeric:true,sensitivity:'base'});
 async function loadAlbums(){const d=await(await fetch('/api/albums')).json();const current=await(await fetch('/api/display')).json();album.innerHTML=d.albums.sort(byName).map(x=>`<option>${x}</option>`).join('');album.value=current.album;if(album.selectedIndex<0)album.selectedIndex=0;await loadImages()}
 async function loadImages(){const d=await(await fetch('/api/albums/'+encodeURIComponent(album.value))).json();image.innerHTML='<option value=""></option>'+d.images.sort(byName).map(x=>`<option>${x}</option>`).join('')}
 display.onclick=async()=>{const b={album:album.value};if(image.value)b.image=image.value;const r=await fetch('/api/display',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});result.textContent=await r.text()}
-album.onchange=loadImages;loadAlbums();
+async function loadSettings(){const s=await(await fetch('/api/settings')).json();playback.value=s.playback;interval.value=s.interval}
+save.onclick=async()=>{const r=await fetch('/api/settings',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({playback:playback.value,interval:+interval.value})});result.textContent=await r.text()}
+album.onchange=loadImages;loadAlbums().then(loadSettings);
 </script></body></html>"#;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -86,13 +92,15 @@ impl Selection {
     }
 }
 
-/// Shows the first image of `album` that follows `after` (or the album's first image) and loads successfully.
+/// Shows the image of `album` that the player picks after `after` (without `after`: the album's first image,
+/// or a random one in random mode), skipping images that fail to load.
 ///
-/// Each image is tried at most once. Stops without changing the display when it would come back
-/// to `after` or to the first image it tried. Writes the shown image's name into `shown` and returns its length.
+/// Stops without changing the display when it would come back to `after` or to the first image it tried,
+/// or after [`MAX_LOAD_ATTEMPTS`]. Writes the shown image's name into `shown` and returns its length.
 fn show_next_image(
     sd_ctx: &mut sd_card::SdContext<'_>,
     display: &mut Display<'_>,
+    player: &mut playback::Player,
     album: &str,
     after: Option<&[u8]>,
     shown: &mut [u8; NAME_SIZE],
@@ -101,8 +109,8 @@ fn show_next_image(
     let mut position_len = after.map(|after| copy_bytes(&mut position, after));
     let mut first_tried = [0u8; NAME_SIZE];
     let mut first_tried_len = None;
-    loop {
-        let candidate_len = playback::next_image(sd_ctx, album, position_len.map(|len| &position[..len]), shown)?;
+    for _ in 0..MAX_LOAD_ATTEMPTS {
+        let candidate_len = player.pick(sd_ctx, album, position_len.map(|len| &position[..len]), shown)?;
         let candidate = &shown[..candidate_len];
         if after == Some(candidate) || first_tried_len.is_some_and(|len| &first_tried[..len] == candidate) {
             return None;
@@ -119,11 +127,17 @@ fn show_next_image(
         defmt::warn!("Skipping image that failed to load: {}/{}", album, name);
         position_len = Some(copy_bytes(&mut position, candidate));
     }
+    None
 }
 
 /// Advances to the next image of the current album once the playback interval has passed.
-fn advance_playback(sd_ctx: &mut sd_card::SdContext<'_>, display: &mut Display<'_>, selection: &mut Selection) {
-    if playback::SETTINGS.playback != playback::Playback::Sequential || selection.shown_at.elapsed() < playback::SETTINGS.interval {
+fn advance_playback(
+    sd_ctx: &mut sd_card::SdContext<'_>,
+    display: &mut Display<'_>,
+    player: &mut playback::Player,
+    selection: &mut Selection,
+) {
+    if player.settings.playback == playback::Playback::Off || selection.shown_at.elapsed() < player.settings.interval {
         return;
     }
     let mut album = [0u8; NAME_SIZE];
@@ -132,7 +146,7 @@ fn advance_playback(sd_ctx: &mut sd_card::SdContext<'_>, display: &mut Display<'
         return;
     };
     let mut image = [0u8; NAME_SIZE];
-    match show_next_image(sd_ctx, display, album, Some(selection.image()), &mut image) {
+    match show_next_image(sd_ctx, display, player, album, Some(selection.image()), &mut image) {
         Some(image_len) => selection.set(album.as_bytes(), &image[..image_len]),
         // Nothing else to show; try again after the next interval.
         None => selection.shown_at = Instant::now(),
@@ -155,7 +169,7 @@ pub async fn serve(
 
     let mut request = [0u8; BUFFER_SIZE];
     let mut request_len = 0;
-    let mut response = [0u8; BUFFER_SIZE];
+    let mut response = [0u8; RESPONSE_SIZE];
     let mut scratch = [0u8; BUFFER_SIZE];
     let mut display = Display {
         panel_top,
@@ -164,9 +178,10 @@ pub async fn serve(
         hub75_bottom,
     };
     let mut selection = Selection::new(b"album_01", b"image_0001.png");
+    let mut player = playback::Player::new(playback::Settings::load(sd_ctx));
 
     loop {
-        advance_playback(sd_ctx, &mut display, &mut selection);
+        advance_playback(sd_ctx, &mut display, &mut player, &mut selection);
         if !module.is_ready() {
             Timer::after_millis(2).await;
             continue;
@@ -211,7 +226,14 @@ pub async fn serve(
             }
 
             if let Some(request_end) = complete_request(&request[..request_len]) {
-                let response_len = handle_request(&request[..request_end], &mut response, sd_ctx, &mut display, &mut selection);
+                let response_len = handle_request(
+                    &request[..request_end],
+                    &mut response,
+                    sd_ctx,
+                    &mut display,
+                    &mut player,
+                    &mut selection,
+                );
                 if let Err(error) = send_http_response(module, link_id, &response[..response_len]).await {
                     #[cfg(feature = "defmt")]
                     defmt::error!("ST67 HTTP response failed: {:?}", error);
@@ -381,6 +403,7 @@ fn handle_request(
     response: &mut [u8],
     sd_ctx: &mut sd_card::SdContext<'_>,
     display: &mut Display<'_>,
+    player: &mut playback::Player,
     selection: &mut Selection,
 ) -> usize {
     let line_end = find(request, b"\r\n").unwrap_or(request.len());
@@ -465,7 +488,7 @@ fn handle_request(
                     display.refresh();
                     image_name.as_bytes()
                 }),
-            None => show_next_image(sd_ctx, display, album, None, &mut first_image).map(|len| &first_image[..len]),
+            None => show_next_image(sd_ctx, display, player, album, None, &mut first_image).map(|len| &first_image[..len]),
         };
         return match shown {
             Some(image_name) => {
@@ -473,6 +496,38 @@ fn handle_request(
                 http_response(response, b"200 OK", b"application/json", br#"{"status":"ok"}"#)
             }
             None => http_response(response, b"404 Not Found", b"application/json", br#"{"status":"not_found"}"#),
+        };
+    }
+    if path == b"/api/settings" {
+        if method == b"GET" {
+            let mut body = [0u8; 128];
+            return match player.settings.write_json(&mut body, false) {
+                Some(body_len) => http_response(response, b"200 OK", b"application/json", &body[..body_len]),
+                None => http_response(response, b"500 Internal Server Error", b"text/plain", b"settings too long"),
+            };
+        }
+        if method != b"PUT" {
+            return http_response(response, b"405 Method Not Allowed", b"text/plain", b"method not allowed");
+        }
+        let body_start = find(request, b"\r\n\r\n").map(|index| index + 4).unwrap_or(request.len());
+        let mut settings = player.settings;
+        if settings.update_from_json(&request[body_start..]).is_none() {
+            return http_response(response, b"400 Bad Request", b"application/json", br#"{"status":"bad_request"}"#);
+        }
+        player.settings = settings;
+        return match settings.save(sd_ctx) {
+            Ok(()) => http_response(response, b"200 OK", b"application/json", br#"{"status":"ok"}"#),
+            Err(_error) => {
+                #[cfg(feature = "defmt")]
+                defmt::error!("Saving settings failed: {:?}", _error);
+                // The new settings stay active until the next reboot.
+                http_response(
+                    response,
+                    b"500 Internal Server Error",
+                    b"application/json",
+                    br#"{"status":"not_saved"}"#,
+                )
+            }
         };
     }
     http_response(response, b"404 Not Found", b"text/plain", b"not found")
@@ -487,8 +542,8 @@ fn percent_decode<'a>(input: &[u8], output: &'a mut [u8]) -> Option<&'a str> {
     let mut index = 0;
     while index < input.len() {
         let byte = if input[index] == b'%' {
-            let high = hex_value(*input.get(index + 1)?)?;
-            let low = hex_value(*input.get(index + 2)?)?;
+            let high = json::hex_value(*input.get(index + 1)?)?;
+            let low = json::hex_value(*input.get(index + 2)?)?;
             index += 3;
             high << 4 | low
         } else {
@@ -501,143 +556,24 @@ fn percent_decode<'a>(input: &[u8], output: &'a mut [u8]) -> Option<&'a str> {
     core::str::from_utf8(&output[..len]).ok()
 }
 
-fn hex_value(byte: u8) -> Option<u8> {
-    (byte as char).to_digit(16).map(|digit| digit as u8)
-}
-
 /// Parses `{"album": "...", "image": "..."}` where `image` is optional. Other members with string or scalar values are ignored.
 fn parse_display_request<'a>(body: &[u8], album_output: &'a mut [u8], image_output: &'a mut [u8]) -> Option<(&'a str, Option<&'a str>)> {
-    let mut reader = JsonReader { bytes: body, position: 0 };
     let mut album_len = None;
     let mut image_len = None;
-    reader.expect(b'{')?;
-    if reader.peek()? == b'}' {
-        reader.position += 1;
-    } else {
-        loop {
-            let mut key = [0u8; 8];
-            let key_len = reader.string(&mut key)?;
-            let key = key.get(..key_len).unwrap_or(&[]);
-            reader.expect(b':')?;
-            match key {
-                b"album" => album_len = Some(reader.string(album_output)?),
-                b"image" => image_len = Some(reader.string(image_output)?),
-                _ => reader.skip_value()?,
-            }
-            match reader.next()? {
-                b',' => continue,
-                b'}' => break,
-                _ => return None,
-            }
+    json::Reader::new(body).object(|key, reader| {
+        match key {
+            b"album" => album_len = Some(reader.string(album_output)?),
+            b"image" => image_len = Some(reader.string(image_output)?),
+            _ => reader.skip_value()?,
         }
-    }
-    reader.skip_whitespace();
-    if reader.position != body.len() {
-        return None;
-    }
+        Some(())
+    })?;
     let album = core::str::from_utf8(album_output.get(..album_len?)?).ok()?;
     let image = match image_len {
         Some(image_len) => Some(core::str::from_utf8(image_output.get(..image_len)?).ok()?),
         None => None,
     };
     Some((album, image))
-}
-
-struct JsonReader<'a> {
-    bytes: &'a [u8],
-    position: usize,
-}
-
-impl JsonReader<'_> {
-    fn skip_whitespace(&mut self) {
-        while self
-            .bytes
-            .get(self.position)
-            .is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
-        {
-            self.position += 1;
-        }
-    }
-
-    fn peek(&mut self) -> Option<u8> {
-        self.skip_whitespace();
-        self.bytes.get(self.position).copied()
-    }
-
-    fn next(&mut self) -> Option<u8> {
-        let byte = self.peek()?;
-        self.position += 1;
-        Some(byte)
-    }
-
-    fn expect(&mut self, expected: u8) -> Option<()> {
-        (self.next()? == expected).then_some(())
-    }
-
-    /// Decodes a JSON string into `output` and returns its full decoded length,
-    /// which exceeds `output.len()` if the string did not fit.
-    fn string(&mut self, output: &mut [u8]) -> Option<usize> {
-        self.expect(b'"')?;
-        let mut len = 0;
-        loop {
-            let byte = *self.bytes.get(self.position)?;
-            self.position += 1;
-            let mut utf8 = [0u8; 4];
-            let utf8_len = match byte {
-                b'"' => return Some(len),
-                b'\\' => {
-                    let escape = *self.bytes.get(self.position)?;
-                    self.position += 1;
-                    let character = match escape {
-                        b'"' | b'\\' | b'/' => escape as char,
-                        b'b' => '\u{8}',
-                        b'f' => '\u{c}',
-                        b'n' => '\n',
-                        b'r' => '\r',
-                        b't' => '\t',
-                        b'u' => {
-                            let digits = self.bytes.get(self.position..self.position + 4)?;
-                            self.position += 4;
-                            let code = digits
-                                .iter()
-                                .try_fold(0u32, |code, digit| Some(code << 4 | hex_value(*digit)? as u32))?;
-                            // Surrogate pairs are rejected; file names outside the BMP are not supported.
-                            char::from_u32(code)?
-                        }
-                        _ => return None,
-                    };
-                    character.encode_utf8(&mut utf8).len()
-                }
-                0x00..=0x1f => return None,
-                _ => {
-                    utf8[0] = byte;
-                    1
-                }
-            };
-            for byte in &utf8[..utf8_len] {
-                if let Some(slot) = output.get_mut(len) {
-                    *slot = *byte;
-                }
-                len += 1;
-            }
-        }
-    }
-
-    fn skip_value(&mut self) -> Option<()> {
-        if self.peek()? == b'"' {
-            self.string(&mut [])?;
-            return Some(());
-        }
-        let start = self.position;
-        while self
-            .bytes
-            .get(self.position)
-            .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'+' | b'.'))
-        {
-            self.position += 1;
-        }
-        (self.position != start).then_some(())
-    }
 }
 
 fn http_response(response: &mut [u8], status: &[u8], content_type: &[u8], body: &[u8]) -> usize {

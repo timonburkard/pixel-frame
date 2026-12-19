@@ -4,6 +4,7 @@
 mod clock;
 mod hub75;
 mod image;
+mod json;
 mod playback;
 mod sd_card;
 mod st67_server;
