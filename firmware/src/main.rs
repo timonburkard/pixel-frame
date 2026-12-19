@@ -571,8 +571,11 @@ async fn main(_spawner: Spawner) {
         peripherals.PE13,
         peripherals.PE11,
     );
+
     st67_spi.power_on().await;
+
     let mut has_wifi_ip = drain_st67_ready_messages(&mut st67_spi).await;
+
     if !has_wifi_ip {
         match wait_for_wifi_ip(&mut st67_spi).await {
             Ok(()) => has_wifi_ip = true,
@@ -603,6 +606,9 @@ async fn main(_spawner: Spawner) {
             }
         }
     }
+
+    #[cfg(feature = "defmt")]
+    defmt::flush();
 
     let mut hub75_top = Hub75::new(embassy_stm32::dma::Channel::new(peripherals.GPDMA1_CH0, Irqs), 0, GpioPort::G);
     let mut hub75_bottom = Hub75::new(embassy_stm32::dma::Channel::new(peripherals.GPDMA1_CH1, Irqs), 1, GpioPort::F);
