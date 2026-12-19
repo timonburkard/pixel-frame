@@ -38,8 +38,15 @@ async fn main(_spawner: Spawner) {
         peripherals.PE11,
     );
     st67_spi.power_on().await;
-    st67_wifi::drain_ready_messages(&mut st67_spi).await;
-    if let Err(error) = st67_wifi::wait_for_wifi_ip(&mut st67_spi).await {
+    let mut got_ip = st67_wifi::drain_ready_messages(&mut st67_spi).await;
+    match st67_server::set_hostname(&mut st67_spi).await {
+        Ok(got_ip_meanwhile) => got_ip |= got_ip_meanwhile,
+        Err(_error) => {
+            #[cfg(feature = "defmt")]
+            defmt::error!("ST67 hostname setup failed: {:?}", _error);
+        }
+    }
+    if !got_ip && let Err(error) = st67_wifi::wait_for_wifi_ip(&mut st67_spi).await {
         #[cfg(feature = "defmt")]
         defmt::error!("ST67 Wi-Fi IP timeout: {:?}", error);
     }

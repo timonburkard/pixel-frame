@@ -10,6 +10,8 @@ use super::{
 const BUFFER_SIZE: usize = 2048;
 const SOCKET_CHUNK_SIZE: usize = 1200;
 const NAME_SIZE: usize = 128;
+// Sent in DHCP requests; at most 32 characters.
+const SET_HOSTNAME_COMMAND: &[u8] = b"AT+CWHOSTNAME=\"pixel-frame\"\r\n";
 
 const INDEX_HTML: &[u8] = br#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Pixel Frame</title><style>body{font-family:sans-serif;margin:2rem}select,button{font-size:1.1rem;padding:.5rem;margin:.25rem}pre{color:#555}</style></head><body><h1>Pixel Frame</h1><label>Album <select id="album"></select></label><label>Image <select id="image"></select></label><button id="display">Display</button><pre id="result"></pre><script>
 let current={};
@@ -118,6 +120,14 @@ pub async fn serve(
         }
         Timer::after_millis(2).await;
     }
+}
+
+/// Sets the hostname the module reports via DHCP, so it must run before the IP is assigned.
+/// Returns whether `+CW:GOTIP` arrived while waiting for the reply.
+pub async fn set_hostname(module: &mut St67Spi<'_>) -> Result<bool, Error> {
+    let mut response = [0u8; BUFFER_SIZE];
+    let response_len = send_command(module, SET_HOSTNAME_COMMAND, b"OK\r\n", &mut response, Duration::from_secs(3)).await?;
+    Ok(contains(&response[..response_len], b"+CW:GOTIP"))
 }
 
 async fn configure_server(module: &mut St67Spi<'_>) -> Result<(), Error> {

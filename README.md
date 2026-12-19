@@ -16,6 +16,16 @@ http://<frame-ip>/
 
 The frame's IP address is reported by the firmware at startup; one example is `192.168.1.243`. It may change because the address is assigned by DHCP.
 
+To keep the address fixed, create a DHCP reservation (often called "static lease" or "fixed IP") for the frame in your router. The frame registers itself with the hostname `pixel-frame`, so it is easy to find in the router's device list. Depending on the router, `http://pixel-frame/` may also work.
+
+If the name does not resolve, map it manually in the hosts file of your computer (`C:\Windows\System32\drivers\etc\hosts` on Windows, `/etc/hosts` on Linux and macOS; editing requires administrator rights):
+
+```text
+192.168.1.243  pixel-frame
+```
+
+Then open `http://pixel-frame/`. This only works on that computer, and requires the fixed IP from the DHCP reservation.
+
 Images are read from the SD card using this structure:
 
 ```text
