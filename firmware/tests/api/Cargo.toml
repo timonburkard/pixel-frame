@@ -1,0 +1,8 @@
+[package]
+edition = "2024"
+name = "pixel-frame-api-test"
+version = "0.1.0"
+publish = false
+description = "Tests the web API of a running pixel-frame over the network"
+
+[dependencies]

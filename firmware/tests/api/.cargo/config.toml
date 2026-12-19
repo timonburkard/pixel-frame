@@ -1,0 +1,3 @@
+# The parent firmware/.cargo/config.toml targets the MCU; these tests run on the host.
+[build]
+target = "host-tuple"

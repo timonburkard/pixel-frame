@@ -5,3 +5,4 @@
 
 # Firmware
 firmware/target/
+firmware/tests/api/target/

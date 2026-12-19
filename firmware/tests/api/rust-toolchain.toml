@@ -1,0 +1,4 @@
+# `build.target = "host-tuple"` (see .cargo/config.toml) needs Rust 1.91 or newer.
+[toolchain]
+channel = "1.92.0"
+components = ["clippy", "rustfmt"]
