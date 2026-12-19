@@ -34,12 +34,12 @@ Images are read from the SD card using this structure:
 
 Available API endpoints:
 
-| Method | Endpoint              | Description                                 |
-| ------ | --------------------- | ------------------------------------------- |
-| `GET`  | `/api/albums`         | Lists album directories                     |
-| `GET`  | `/api/albums/<album>` | Lists PNG images in an album (URL-encoded)  |
-| `GET`  | `/api/display`        | Returns the currently displayed album/image |
-| `PUT`  | `/api/display`        | Displays one selected PNG statically        |
+| Method | Endpoint              | Description                                        |
+| ------ | --------------------- | -------------------------------------------------- |
+| `GET`  | `/api/albums`         | Lists album directories                            |
+| `GET`  | `/api/albums/<album>` | Lists PNG images in an album (URL-encoded)         |
+| `GET`  | `/api/display`        | Returns the currently displayed album/image        |
+| `PUT`  | `/api/display`        | Displays an album, starting at an (optional) image |
 
 Example display request (`PUT /api/display`, same shape as the `GET` response):
 
@@ -49,6 +49,10 @@ Example display request (`PUT /api/display`, same shape as the `GET` response):
   "image": "image_0001.png"
 }
 ```
+
+`image` is optional; without it, the album's first image is shown. Images are ordered by name, case-insensitively and with numbers compared by value (`image_2.png` before `image_10.png`).
+
+The frame then plays the album: every 5 seconds it shows the next image and starts over after the last one. Images that fail to load are skipped. Each display request restarts the 5 seconds. Playback and interval are fixed for now.
 
 ## Documentation
 
