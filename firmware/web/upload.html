@@ -1,0 +1,200 @@
+<!doctype html>
+<html>
+
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width">
+    <title>Pixel Frame - Upload</title>
+    <style>
+        body {
+            font-family: sans-serif;
+            margin: 2rem;
+        }
+
+        input,
+        select,
+        button {
+            font-size: 1.1rem;
+            padding: .5rem;
+            margin: .25rem;
+        }
+
+        pre {
+            color: #555;
+        }
+
+        #gallery {
+            display: flex;
+            flex-wrap: wrap;
+            gap: .5rem;
+            margin: .5rem 0;
+        }
+
+        #gallery img {
+            width: 128px;
+            height: 128px;
+            /* Keep the pixel-art look instead of blurring the 128x128 images. */
+            image-rendering: pixelated;
+            background: #000;
+        }
+    </style>
+</head>
+
+<body>
+    <h1>Pixel Frame - Upload</h1>
+    <p><a href="/">Back to the frame</a></p>
+    <hr>
+    <h2>New album</h2>
+    <p>
+        <!-- The frame can only create 8.3 names: up to 8 characters. -->
+        <input id="name" placeholder="NAME" maxlength="8" pattern="[A-Z0-9_\-]{1,8}" title="1 to 8 characters: A-Z, 0-9, _ or -">
+        <button id="create">Create</button>
+    </p>
+    <hr>
+    <h2>Upload images</h2>
+    <p>
+        <label>Album <select id="album"></select></label>
+        <input id="files" type="file" accept="image/*" multiple>
+        <button id="upload">Upload</button>
+    </p>
+    <p>Images are cropped to a square in the middle and scaled to 128 x 128 pixels.</p>
+    <div id="gallery"></div>
+
+    <pre id="result"></pre>
+
+    <script>
+        const SIZE = 128;
+        // Largest PNG the frame accepts.
+        const MAX_PNG_SIZE = 64 * 1024;
+
+        const nameInput = document.getElementById('name');
+        const album = document.getElementById('album');
+        const files = document.getElementById('files');
+        const gallery = document.getElementById('gallery');
+        const result = document.getElementById('result');
+
+        // Same order as the firmware's playback: case-insensitive, numbers compared by value.
+        const byName = (a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
+
+        // The frame serves one connection at a time, so all requests are queued and sent one after another.
+        let queue = Promise.resolve();
+        function request(path, options) {
+            const response = queue.then(() => fetch(path, options));
+            queue = response.then((r) => r.clone().blob(), () => {}).catch(() => {});
+            return response;
+        }
+
+        const getJson = async (path) => (await request(path)).json();
+        const imagePath = (albumName, imageName) => `/api/albums/${encodeURIComponent(albumName)}/${encodeURIComponent(imageName)}`;
+
+        async function loadAlbums(selected) {
+            const { albums } = await getJson('/api/albums');
+            album.innerHTML = albums.sort(byName).map((name) => `<option>${name}</option>`).join('');
+            if (selected) album.value = selected;
+            await loadImages();
+        }
+
+        // Increased on every album change so that thumbnails of a previous album stop loading.
+        let galleryVersion = 0;
+
+        async function loadImages() {
+            const version = ++galleryVersion;
+            const albumName = album.value;
+            gallery.replaceChildren();
+            if (!albumName) return;
+            const { images } = await getJson('/api/albums/' + encodeURIComponent(albumName));
+            if (version !== galleryVersion) return;
+            for (const name of images.sort(byName)) gallery.append(thumbnail(name));
+            for (const img of gallery.children) {
+                const response = await request(imagePath(albumName, img.alt));
+                if (version !== galleryVersion) return;
+                if (response.ok) img.src = URL.createObjectURL(await response.blob());
+            }
+        }
+
+        function thumbnail(name, blob) {
+            const img = document.createElement('img');
+            img.alt = img.title = name;
+            if (blob) img.src = URL.createObjectURL(blob);
+            return img;
+        }
+
+        // Crops the middle square of an image file and scales it to 128 x 128 pixels, as PNG.
+        async function toFramePng(file) {
+            const bitmap = await createImageBitmap(file);
+            const side = Math.min(bitmap.width, bitmap.height);
+            const canvas = document.createElement('canvas');
+            canvas.width = canvas.height = SIZE;
+            const context = canvas.getContext('2d');
+            context.imageSmoothingQuality = 'high';
+            context.drawImage(bitmap, (bitmap.width - side) / 2, (bitmap.height - side) / 2, side, side, 0, 0, SIZE, SIZE);
+            bitmap.close();
+            return new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+        }
+
+        nameInput.oninput = () => { nameInput.value = nameInput.value.toUpperCase(); };
+
+        document.getElementById('create').onclick = async () => {
+            const name = nameInput.value;
+            if (!nameInput.checkValidity() || !name) {
+                result.textContent = 'Album names have 1 to 8 characters: A-Z, 0-9, _ or -';
+                return;
+            }
+            const response = await request('/api/albums', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ name }),
+            });
+            result.textContent = await response.text();
+            if (response.ok) {
+                nameInput.value = '';
+                await loadAlbums(name);
+            }
+        };
+
+        document.getElementById('upload').onclick = async () => {
+            const albumName = album.value;
+            const selected = [...files.files];
+            if (!albumName || selected.length === 0) {
+                result.textContent = 'Choose an album and at least one image.';
+                return;
+            }
+            const lines = [];
+            for (const [index, file] of selected.entries()) {
+                result.textContent = [...lines, `Uploading ${index + 1}/${selected.length}: ${file.name}`].join('\n');
+                let png;
+                try {
+                    png = await toFramePng(file);
+                } catch {
+                    lines.push(`${file.name}: not an image`);
+                    continue;
+                }
+                if (png.size > MAX_PNG_SIZE) {
+                    lines.push(`${file.name}: too large after resizing (${png.size} bytes)`);
+                    continue;
+                }
+                const response = await request('/api/albums/' + encodeURIComponent(albumName), {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'image/png' },
+                    body: png,
+                });
+                const text = await response.text();
+                if (!response.ok) {
+                    lines.push(`${file.name}: ${text}`);
+                    continue;
+                }
+                const { image } = JSON.parse(text);
+                lines.push(`${file.name}: saved as ${image}`);
+                if (album.value === albumName) gallery.append(thumbnail(image, png));
+            }
+            result.textContent = lines.join('\n');
+            files.value = '';
+        };
+
+        album.onchange = loadImages;
+
+        loadAlbums();
+    </script>
+</body>
+
+</html>

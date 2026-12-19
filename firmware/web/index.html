@@ -1,0 +1,162 @@
+<!doctype html>
+<html>
+
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width">
+    <title>Pixel Frame</title>
+    <style>
+        body {
+            font-family: sans-serif;
+            margin: 2rem;
+        }
+
+        select,
+        button {
+            font-size: 1.1rem;
+            padding: .5rem;
+            margin: .25rem;
+        }
+
+        pre {
+            color: #555;
+        }
+
+        #gallery {
+            display: flex;
+            flex-wrap: wrap;
+            gap: .5rem;
+            margin: .5rem 0;
+        }
+
+        #gallery img {
+            width: 128px;
+            height: 128px;
+            /* Keep the pixel-art look instead of blurring the 128x128 images. */
+            image-rendering: pixelated;
+            background: #000;
+            border: 3px solid transparent;
+            cursor: pointer;
+        }
+
+        #gallery img:hover {
+            border-color: #888;
+        }
+
+        #gallery img.selected {
+            border-color: #e33;
+        }
+    </style>
+</head>
+
+<body>
+    <h1>Pixel Frame</h1>
+    <p><a href="/upload">Upload images and create albums</a></p>
+    <hr>
+    <p>
+        <label>Playback
+            <select id="playback">
+                <option>off</option>
+                <option>sequential</option>
+                <option>random</option>
+            </select>
+        </label>
+        <label>Interval <input id="interval" type="number" min="3" max="86400" style="width: 5rem"> (s)</label>
+    </p>
+    <hr>
+    <label>Album <select id="album"></select></label>
+    <button id="play">Play album</button>
+    <div id="gallery"></div>
+
+    <pre id="result"></pre>
+
+    <script>
+        const album = document.getElementById('album');
+        const gallery = document.getElementById('gallery');
+        const playback = document.getElementById('playback');
+        const interval = document.getElementById('interval');
+        const result = document.getElementById('result');
+
+        // Same order as the firmware's playback: case-insensitive, numbers compared by value.
+        const byName = (a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' });
+
+        // The frame serves one connection at a time, so all requests are queued and sent one after another.
+        let queue = Promise.resolve();
+        function request(path, options) {
+            const response = queue.then(() => fetch(path, options));
+            queue = response.then((r) => r.clone().blob(), () => { }).catch(() => { });
+            return response;
+        }
+
+        const getJson = async (path) => (await request(path)).json();
+
+        async function put(path, body) {
+            const response = await request(path, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body),
+            });
+            result.textContent = await response.text();
+            return response.ok;
+        }
+
+        async function loadAlbums() {
+            const { albums } = await getJson('/api/albums');
+            const current = await getJson('/api/display');
+            album.innerHTML = albums.sort(byName).map((name) => `<option>${name}</option>`).join('');
+            album.value = current.album;
+            if (album.selectedIndex < 0) album.selectedIndex = 0;
+            await loadImages();
+        }
+
+        // Increased on every album change so that thumbnails of a previous album stop loading.
+        let galleryVersion = 0;
+
+        async function loadImages() {
+            const version = ++galleryVersion;
+            const albumName = album.value;
+            const { images } = await getJson('/api/albums/' + encodeURIComponent(albumName));
+            if (version !== galleryVersion) return;
+
+            gallery.replaceChildren(...images.sort(byName).map((name) => {
+                const thumbnail = document.createElement('img');
+                thumbnail.alt = thumbnail.title = name;
+                thumbnail.onclick = () => display(albumName, name, thumbnail);
+                return thumbnail;
+            }));
+
+            for (const thumbnail of gallery.children) {
+                const response = await request(`/api/albums/${encodeURIComponent(albumName)}/${encodeURIComponent(thumbnail.alt)}`);
+                if (version !== galleryVersion) return;
+                if (response.ok) thumbnail.src = URL.createObjectURL(await response.blob());
+            }
+        }
+
+        // Without an image, the album plays from its first image.
+        async function display(albumName, imageName, thumbnail) {
+            const body = { album: albumName };
+            if (imageName) body.image = imageName;
+            if (!(await put('/api/display', body))) return;
+            for (const other of gallery.children) other.classList.toggle('selected', other === thumbnail);
+        }
+
+        async function loadSettings() {
+            const settings = await getJson('/api/settings');
+            playback.value = settings.playback;
+            interval.value = settings.interval;
+        }
+
+        document.getElementById('play').onclick = () => display(album.value, null, null);
+
+        // Settings apply as soon as they change; the interval when leaving the field or pressing Enter.
+        playback.onchange = interval.onchange = () =>
+            put('/api/settings', { playback: playback.value, interval: Number(interval.value) });
+
+        album.onchange = loadImages;
+
+        loadSettings();
+        loadAlbums();
+    </script>
+</body>
+
+</html>
