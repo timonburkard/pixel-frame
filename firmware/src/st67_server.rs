@@ -9,11 +9,13 @@ use super::{
 
 const BUFFER_SIZE: usize = 2048;
 const SOCKET_CHUNK_SIZE: usize = 1200;
+const NAME_SIZE: usize = 128;
 
-const INDEX_HTML: &[u8] = br#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Pixel Frame</title><style>body{font-family:sans-serif;margin:2rem}select,button{font-size:1.1rem;padding:.5rem;margin:.25rem}pre{color:#555}</style></head><body><h1>Pixel Frame</h1><label>Album <select id="album"></select></label><label>Image <select id="image"></select></label><button id="show">Show</button><pre id="status"></pre><script>
-async function loadAlbums(){const r=await fetch('/api/albums');const d=await r.json();album.innerHTML=d.albums.map(x=>`<option>${x}</option>`).join('');await loadImages()}
-async function loadImages(){const r=await fetch('/api/albums/'+encodeURIComponent(album.value));const d=await r.json();image.innerHTML=d.images.map(x=>`<option>${x}</option>`).join('')}
-show.onclick=async()=>{const r=await fetch('/api/display',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({album:album.value,image:image.value})});status.textContent=await r.text()}
+const INDEX_HTML: &[u8] = br#"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Pixel Frame</title><style>body{font-family:sans-serif;margin:2rem}select,button{font-size:1.1rem;padding:.5rem;margin:.25rem}pre{color:#555}</style></head><body><h1>Pixel Frame</h1><label>Album <select id="album"></select></label><label>Image <select id="image"></select></label><button id="show">Show</button><pre id="result"></pre><script>
+let current={};
+async function loadAlbums(){const d=await(await fetch('/api/albums')).json();current=await(await fetch('/api/display')).json();album.innerHTML=d.albums.map(x=>`<option>${x}</option>`).join('');album.value=current.album;if(album.selectedIndex<0)album.selectedIndex=0;await loadImages()}
+async function loadImages(){const d=await(await fetch('/api/albums/'+encodeURIComponent(album.value))).json();image.innerHTML=d.images.map(x=>`<option>${x}</option>`).join('');if(album.value==current.album)image.value=current.image;if(image.selectedIndex<0)image.selectedIndex=0}
+show.onclick=async()=>{const r=await fetch('/api/display',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({album:album.value,image:image.value})});result.textContent=await r.text();if(r.ok)current={album:album.value,image:image.value}}
 album.onchange=loadImages;loadAlbums();
 </script></body></html>"#;
 
@@ -44,9 +46,9 @@ pub async fn serve(
     let mut request_len = 0;
     let mut response = [0u8; BUFFER_SIZE];
     let mut scratch = [0u8; BUFFER_SIZE];
-    let mut current_album = [0u8; 64];
+    let mut current_album = [0u8; NAME_SIZE];
     let mut current_album_len = copy_bytes(&mut current_album, b"album-01");
-    let mut current_image = [0u8; 128];
+    let mut current_image = [0u8; NAME_SIZE];
     let mut current_image_len = copy_bytes(&mut current_image, b"image_0001.png");
 
     loop {
@@ -271,9 +273,9 @@ fn handle_request(
     panel_bottom: &mut hub75::Panel,
     hub75_top: &mut hub75::Hub75,
     hub75_bottom: &mut hub75::Hub75,
-    current_album: &mut [u8; 64],
+    current_album: &mut [u8; NAME_SIZE],
     current_album_len: &mut usize,
-    current_image: &mut [u8; 128],
+    current_image: &mut [u8; NAME_SIZE],
     current_image_len: &mut usize,
 ) -> usize {
     let line_end = find(request, b"\r\n").unwrap_or(request.len());
@@ -298,9 +300,7 @@ fn handle_request(
             if !first {
                 body_len = append_byte(&mut body, body_len, b',');
             }
-            body_len = append_byte(&mut body, body_len, b'"');
-            body_len = append_text(&mut body, body_len, album.as_bytes());
-            body_len = append_byte(&mut body, body_len, b'"');
+            body_len = append_json_string(&mut body, body_len, album.as_bytes());
             first = false;
             ControlFlow::<()>::Continue(())
         });
@@ -308,54 +308,59 @@ fn handle_request(
         return http_response(response, b"200 OK", b"application/json", &body[..body_len]);
     }
     if method == b"GET" && path.starts_with(b"/api/albums/") {
-        let album_bytes = &path[b"/api/albums/".len()..];
-        let album = match core::str::from_utf8(album_bytes) {
-            Ok(album) => album,
-            Err(_) => return http_response(response, b"400 Bad Request", b"text/plain", b"invalid album"),
+        let mut album_buffer = [0u8; NAME_SIZE];
+        let album = match percent_decode(&path[b"/api/albums/".len()..], &mut album_buffer) {
+            Some(album) if is_valid_name(album) => album,
+            _ => return http_response(response, b"400 Bad Request", b"text/plain", b"invalid album"),
         };
         let mut body = [0u8; BUFFER_SIZE];
-        let mut body_len = append_text(&mut body, 0, b"{\"album\":\"");
-        body_len = append_text(&mut body, body_len, album.as_bytes());
-        body_len = append_text(&mut body, body_len, b"\",\"images\":[");
+        let mut body_len = append_text(&mut body, 0, b"{\"album\":");
+        body_len = append_json_string(&mut body, body_len, album.as_bytes());
+        body_len = append_text(&mut body, body_len, b",\"images\":[");
         let mut first = true;
         let _ = sd_card::list_images(sd_ctx, album, |name| {
             if !first {
                 body_len = append_byte(&mut body, body_len, b',');
             }
-            body_len = append_byte(&mut body, body_len, b'"');
-            body_len = append_text(&mut body, body_len, name.as_bytes());
-            body_len = append_byte(&mut body, body_len, b'"');
+            body_len = append_json_string(&mut body, body_len, name.as_bytes());
             first = false;
             ControlFlow::<()>::Continue(())
         });
         body_len = append_text(&mut body, body_len, b"]}");
         return http_response(response, b"200 OK", b"application/json", &body[..body_len]);
     }
-    if method == b"POST" && path == b"/api/display" {
+    if path == b"/api/display" {
+        if method == b"GET" {
+            let mut body = [0u8; BUFFER_SIZE];
+            let mut body_len = append_text(&mut body, 0, b"{\"album\":");
+            body_len = append_json_string(&mut body, body_len, &current_album[..*current_album_len]);
+            body_len = append_text(&mut body, body_len, b",\"image\":");
+            body_len = append_json_string(&mut body, body_len, &current_image[..*current_image_len]);
+            body_len = append_byte(&mut body, body_len, b'}');
+            return http_response(response, b"200 OK", b"application/json", &body[..body_len]);
+        }
+        if method != b"PUT" {
+            return http_response(response, b"405 Method Not Allowed", b"text/plain", b"method not allowed");
+        }
         let body_start = find(request, b"\r\n\r\n").map(|index| index + 4).unwrap_or(request.len());
         let body = &request[body_start..];
         #[cfg(feature = "defmt")]
         defmt::info!("ST67 display body: {}", core::str::from_utf8(body).unwrap_or("?"));
-        if let (Some(album), Some(image_name)) = (json_string(body, b"album"), json_string(body, b"image")) {
-            let album = match core::str::from_utf8(album) {
-                Ok(album) => album,
-                Err(_) => return http_response(response, b"400 Bad Request", b"text/plain", b"invalid album"),
-            };
-            let image_name = match core::str::from_utf8(image_name) {
-                Ok(image_name) => image_name,
-                Err(_) => return http_response(response, b"400 Bad Request", b"text/plain", b"invalid image"),
-            };
-            match image::load(sd_ctx, album, image_name, panel_top, panel_bottom) {
-                Ok(_) => {
-                    refresh_panels(panel_top, panel_bottom, hub75_top, hub75_bottom);
-                    *current_album_len = copy_bytes(current_album, album.as_bytes());
-                    *current_image_len = copy_bytes(current_image, image_name.as_bytes());
-                    return http_response(response, b"200 OK", b"application/json", br#"{"status":"ok"}"#);
-                }
-                Err(_) => return http_response(response, b"404 Not Found", b"application/json", br#"{"status":"not_found"}"#),
+        let mut album_buffer = [0u8; NAME_SIZE];
+        let mut image_buffer = [0u8; NAME_SIZE];
+        let (album, image_name) = match parse_display_request(body, &mut album_buffer, &mut image_buffer) {
+            Some((album, image_name)) if is_valid_name(album) && is_valid_name(image_name) => (album, image_name),
+            _ => return http_response(response, b"400 Bad Request", b"application/json", br#"{"status":"bad_request"}"#),
+        };
+        return match image::load(sd_ctx, album, image_name, panel_top, panel_bottom) {
+            Ok(_) => {
+                refresh_panels(panel_top, panel_bottom, hub75_top, hub75_bottom);
+                *current_album_len = copy_bytes(current_album, album.as_bytes());
+                *current_image_len = copy_bytes(current_image, image_name.as_bytes());
+                http_response(response, b"200 OK", b"application/json", br#"{"status":"ok"}"#)
             }
-        }
-        return http_response(response, b"400 Bad Request", b"application/json", br#"{"status":"bad_request"}"#);
+            Err(_) => http_response(response, b"404 Not Found", b"application/json", br#"{"status":"not_found"}"#),
+        };
     }
     http_response(response, b"404 Not Found", b"text/plain", b"not found")
 }
@@ -374,26 +379,163 @@ fn refresh_panels(
     hub75_bottom.start_dma(memory_bottom);
 }
 
-fn json_string<'a>(body: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
-    let key_index = find(body, key)?;
-    let mut cursor = key_index + key.len();
-    while cursor < body.len() && body[cursor] != b':' {
-        cursor += 1;
+fn is_valid_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\'])
+}
+
+fn percent_decode<'a>(input: &[u8], output: &'a mut [u8]) -> Option<&'a str> {
+    let mut len = 0;
+    let mut index = 0;
+    while index < input.len() {
+        let byte = if input[index] == b'%' {
+            let high = hex_value(*input.get(index + 1)?)?;
+            let low = hex_value(*input.get(index + 2)?)?;
+            index += 3;
+            high << 4 | low
+        } else {
+            index += 1;
+            input[index - 1]
+        };
+        *output.get_mut(len)? = byte;
+        len += 1;
     }
-    cursor += 1;
-    while cursor < body.len() && (body[cursor] == b' ' || body[cursor] == b'\t') {
-        cursor += 1;
+    core::str::from_utf8(&output[..len]).ok()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    (byte as char).to_digit(16).map(|digit| digit as u8)
+}
+
+/// Parses `{"album": "...", "image": "..."}`. Other members with string or scalar values are ignored.
+fn parse_display_request<'a>(body: &[u8], album_output: &'a mut [u8], image_output: &'a mut [u8]) -> Option<(&'a str, &'a str)> {
+    let mut reader = JsonReader { bytes: body, position: 0 };
+    let mut album_len = None;
+    let mut image_len = None;
+    reader.expect(b'{')?;
+    if reader.peek()? == b'}' {
+        reader.position += 1;
+    } else {
+        loop {
+            let mut key = [0u8; 8];
+            let key_len = reader.string(&mut key)?;
+            let key = key.get(..key_len).unwrap_or(&[]);
+            reader.expect(b':')?;
+            match key {
+                b"album" => album_len = Some(reader.string(album_output)?),
+                b"image" => image_len = Some(reader.string(image_output)?),
+                _ => reader.skip_value()?,
+            }
+            match reader.next()? {
+                b',' => continue,
+                b'}' => break,
+                _ => return None,
+            }
+        }
     }
-    if cursor < body.len() && body[cursor] == b'"' {
-        cursor += 1;
-        let end = body[cursor..].iter().position(|byte| *byte == b'"')?;
-        return Some(&body[cursor..cursor + end]);
+    reader.skip_whitespace();
+    if reader.position != body.len() {
+        return None;
     }
-    let end = body[cursor..]
-        .iter()
-        .position(|byte| *byte == b',' || *byte == b'}' || *byte == b'\r' || *byte == b'\n')
-        .unwrap_or(body.len() - cursor);
-    Some(&body[cursor..cursor + end])
+    let album = core::str::from_utf8(album_output.get(..album_len?)?).ok()?;
+    let image = core::str::from_utf8(image_output.get(..image_len?)?).ok()?;
+    Some((album, image))
+}
+
+struct JsonReader<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+
+impl JsonReader<'_> {
+    fn skip_whitespace(&mut self) {
+        while self
+            .bytes
+            .get(self.position)
+            .is_some_and(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+        {
+            self.position += 1;
+        }
+    }
+
+    fn peek(&mut self) -> Option<u8> {
+        self.skip_whitespace();
+        self.bytes.get(self.position).copied()
+    }
+
+    fn next(&mut self) -> Option<u8> {
+        let byte = self.peek()?;
+        self.position += 1;
+        Some(byte)
+    }
+
+    fn expect(&mut self, expected: u8) -> Option<()> {
+        (self.next()? == expected).then_some(())
+    }
+
+    /// Decodes a JSON string into `output` and returns its full decoded length,
+    /// which exceeds `output.len()` if the string did not fit.
+    fn string(&mut self, output: &mut [u8]) -> Option<usize> {
+        self.expect(b'"')?;
+        let mut len = 0;
+        loop {
+            let byte = *self.bytes.get(self.position)?;
+            self.position += 1;
+            let mut utf8 = [0u8; 4];
+            let utf8_len = match byte {
+                b'"' => return Some(len),
+                b'\\' => {
+                    let escape = *self.bytes.get(self.position)?;
+                    self.position += 1;
+                    let character = match escape {
+                        b'"' | b'\\' | b'/' => escape as char,
+                        b'b' => '\u{8}',
+                        b'f' => '\u{c}',
+                        b'n' => '\n',
+                        b'r' => '\r',
+                        b't' => '\t',
+                        b'u' => {
+                            let digits = self.bytes.get(self.position..self.position + 4)?;
+                            self.position += 4;
+                            let code = digits
+                                .iter()
+                                .try_fold(0u32, |code, digit| Some(code << 4 | hex_value(*digit)? as u32))?;
+                            // Surrogate pairs are rejected; file names outside the BMP are not supported.
+                            char::from_u32(code)?
+                        }
+                        _ => return None,
+                    };
+                    character.encode_utf8(&mut utf8).len()
+                }
+                0x00..=0x1f => return None,
+                _ => {
+                    utf8[0] = byte;
+                    1
+                }
+            };
+            for byte in &utf8[..utf8_len] {
+                if let Some(slot) = output.get_mut(len) {
+                    *slot = *byte;
+                }
+                len += 1;
+            }
+        }
+    }
+
+    fn skip_value(&mut self) -> Option<()> {
+        if self.peek()? == b'"' {
+            self.string(&mut [])?;
+            return Some(());
+        }
+        let start = self.position;
+        while self
+            .bytes
+            .get(self.position)
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'+' | b'.'))
+        {
+            self.position += 1;
+        }
+        (self.position != start).then_some(())
+    }
 }
 
 fn http_response(response: &mut [u8], status: &[u8], content_type: &[u8], body: &[u8]) -> usize {
@@ -489,6 +631,23 @@ fn append_byte(destination: &mut [u8], mut used: usize, byte: u8) -> usize {
     destination[used] = byte;
     used += 1;
     used
+}
+
+fn append_json_string(destination: &mut [u8], mut used: usize, text: &[u8]) -> usize {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    used = append_byte(destination, used, b'"');
+    for &byte in text {
+        used = match byte {
+            b'"' | b'\\' => append_text(destination, used, &[b'\\', byte]),
+            0x00..=0x1f => append_text(
+                destination,
+                used,
+                &[b'\\', b'u', b'0', b'0', HEX[(byte >> 4) as usize], HEX[(byte & 0x0f) as usize]],
+            ),
+            _ => append_byte(destination, used, byte),
+        };
+    }
+    append_byte(destination, used, b'"')
 }
 
 fn copy_bytes(destination: &mut [u8], source: &[u8]) -> usize {

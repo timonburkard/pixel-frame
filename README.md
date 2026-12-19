@@ -24,13 +24,14 @@ Images are read from the SD card using this structure:
 
 Available API endpoints:
 
-| Method | Endpoint              | Description                          |
-| ------ | --------------------- | ------------------------------------ |
-| `GET`  | `/api/albums`         | Lists album directories              |
-| `GET`  | `/api/albums/<album>` | Lists PNG images in an album         |
-| `POST` | `/api/display`        | Displays one selected PNG statically |
+| Method | Endpoint              | Description                                 |
+| ------ | --------------------- | ------------------------------------------- |
+| `GET`  | `/api/albums`         | Lists album directories                     |
+| `GET`  | `/api/albums/<album>` | Lists PNG images in an album (URL-encoded)  |
+| `GET`  | `/api/display`        | Returns the currently displayed album/image |
+| `PUT`  | `/api/display`        | Displays one selected PNG statically        |
 
-Example display request:
+Example display request (`PUT /api/display`, same shape as the `GET` response):
 
 ```json
 {
