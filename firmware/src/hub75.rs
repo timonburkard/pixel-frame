@@ -202,11 +202,6 @@ impl Hub75 {
         assert_eq!(index, DMA_SCAN_WORDS);
     }
 
-    pub fn stop_dma(&self) {
-        let channel = pac::GPDMA1.ch(self.dma_channel_index);
-        channel.cr().modify(|w| w.set_en(false));
-    }
-
     pub fn start_dma(&self, memory: *const [u16; DMA_SCAN_WORDS]) {
         assert!(self.dma_channel_index < DMA_CHANNEL_COUNT);
         let lists = core::ptr::addr_of_mut!(DMA_LINKED_LISTS).cast::<[DmaLinkedListItem; DMA_DESCRIPTOR_COUNT]>();

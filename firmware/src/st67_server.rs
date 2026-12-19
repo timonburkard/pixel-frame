@@ -31,6 +31,58 @@ pub enum Error {
     InvalidResponse,
 }
 
+struct Display<'a> {
+    panel_top: &'a mut hub75::Panel,
+    panel_bottom: &'a mut hub75::Panel,
+    hub75_top: &'a mut hub75::Hub75,
+    hub75_bottom: &'a mut hub75::Hub75,
+}
+
+impl Display<'_> {
+    fn refresh(&mut self) {
+        let memory_top = hub75::scan_memory_top();
+        self.hub75_top.refresh_memory(self.panel_top, memory_top);
+        self.hub75_top.start_dma(memory_top);
+        let memory_bottom = hub75::scan_memory_bottom();
+        self.hub75_bottom.refresh_memory(self.panel_bottom, memory_bottom);
+        self.hub75_bottom.start_dma(memory_bottom);
+    }
+}
+
+/// The album and image currently shown on the display.
+struct Selection {
+    album: [u8; NAME_SIZE],
+    album_len: usize,
+    image: [u8; NAME_SIZE],
+    image_len: usize,
+}
+
+impl Selection {
+    fn new(album: &[u8], image: &[u8]) -> Self {
+        let mut selection = Self {
+            album: [0; NAME_SIZE],
+            album_len: 0,
+            image: [0; NAME_SIZE],
+            image_len: 0,
+        };
+        selection.set(album, image);
+        selection
+    }
+
+    fn set(&mut self, album: &[u8], image: &[u8]) {
+        self.album_len = copy_bytes(&mut self.album, album);
+        self.image_len = copy_bytes(&mut self.image, image);
+    }
+
+    fn album(&self) -> &[u8] {
+        &self.album[..self.album_len]
+    }
+
+    fn image(&self) -> &[u8] {
+        &self.image[..self.image_len]
+    }
+}
+
 pub async fn serve(
     module: &mut St67Spi<'_>,
     sd_ctx: &mut sd_card::SdContext<'_>,
@@ -49,10 +101,13 @@ pub async fn serve(
     let mut request_len = 0;
     let mut response = [0u8; BUFFER_SIZE];
     let mut scratch = [0u8; BUFFER_SIZE];
-    let mut current_album = [0u8; NAME_SIZE];
-    let mut current_album_len = copy_bytes(&mut current_album, b"album_01");
-    let mut current_image = [0u8; NAME_SIZE];
-    let mut current_image_len = copy_bytes(&mut current_image, b"image_0001.png");
+    let mut display = Display {
+        panel_top,
+        panel_bottom,
+        hub75_top,
+        hub75_bottom,
+    };
+    let mut selection = Selection::new(b"album_01", b"image_0001.png");
 
     loop {
         if !module.is_ready() {
@@ -99,19 +154,7 @@ pub async fn serve(
             }
 
             if let Some(request_end) = complete_request(&request[..request_len]) {
-                let response_len = handle_request(
-                    &request[..request_end],
-                    &mut response,
-                    sd_ctx,
-                    panel_top,
-                    panel_bottom,
-                    hub75_top,
-                    hub75_bottom,
-                    &mut current_album,
-                    &mut current_album_len,
-                    &mut current_image,
-                    &mut current_image_len,
-                );
+                let response_len = handle_request(&request[..request_end], &mut response, sd_ctx, &mut display, &mut selection);
                 if let Err(error) = send_http_response(module, link_id, &response[..response_len]).await {
                     #[cfg(feature = "defmt")]
                     defmt::error!("ST67 HTTP response failed: {:?}", error);
@@ -280,14 +323,8 @@ fn handle_request(
     request: &[u8],
     response: &mut [u8],
     sd_ctx: &mut sd_card::SdContext<'_>,
-    panel_top: &mut hub75::Panel,
-    panel_bottom: &mut hub75::Panel,
-    hub75_top: &mut hub75::Hub75,
-    hub75_bottom: &mut hub75::Hub75,
-    current_album: &mut [u8; NAME_SIZE],
-    current_album_len: &mut usize,
-    current_image: &mut [u8; NAME_SIZE],
-    current_image_len: &mut usize,
+    display: &mut Display<'_>,
+    selection: &mut Selection,
 ) -> usize {
     let line_end = find(request, b"\r\n").unwrap_or(request.len());
     let mut parts = request[..line_end].split(|byte| *byte == b' ');
@@ -344,9 +381,9 @@ fn handle_request(
         if method == b"GET" {
             let mut body = [0u8; BUFFER_SIZE];
             let mut body_len = append_text(&mut body, 0, b"{\"album\":");
-            body_len = append_json_string(&mut body, body_len, &current_album[..*current_album_len]);
+            body_len = append_json_string(&mut body, body_len, selection.album());
             body_len = append_text(&mut body, body_len, b",\"image\":");
-            body_len = append_json_string(&mut body, body_len, &current_image[..*current_image_len]);
+            body_len = append_json_string(&mut body, body_len, selection.image());
             body_len = append_byte(&mut body, body_len, b'}');
             return http_response(response, b"200 OK", b"application/json", &body[..body_len]);
         }
@@ -363,31 +400,16 @@ fn handle_request(
             Some((album, image_name)) if is_valid_name(album) && is_valid_name(image_name) => (album, image_name),
             _ => return http_response(response, b"400 Bad Request", b"application/json", br#"{"status":"bad_request"}"#),
         };
-        return match image::load(sd_ctx, album, image_name, panel_top, panel_bottom) {
+        return match image::load(sd_ctx, album, image_name, display.panel_top, display.panel_bottom) {
             Ok(_) => {
-                refresh_panels(panel_top, panel_bottom, hub75_top, hub75_bottom);
-                *current_album_len = copy_bytes(current_album, album.as_bytes());
-                *current_image_len = copy_bytes(current_image, image_name.as_bytes());
+                display.refresh();
+                selection.set(album.as_bytes(), image_name.as_bytes());
                 http_response(response, b"200 OK", b"application/json", br#"{"status":"ok"}"#)
             }
             Err(_) => http_response(response, b"404 Not Found", b"application/json", br#"{"status":"not_found"}"#),
         };
     }
     http_response(response, b"404 Not Found", b"text/plain", b"not found")
-}
-
-fn refresh_panels(
-    panel_top: &mut hub75::Panel,
-    panel_bottom: &mut hub75::Panel,
-    hub75_top: &mut hub75::Hub75,
-    hub75_bottom: &mut hub75::Hub75,
-) {
-    let memory_top = hub75::scan_memory_top();
-    hub75_top.refresh_memory(panel_top, memory_top);
-    hub75_top.start_dma(memory_top);
-    let memory_bottom = hub75::scan_memory_bottom();
-    hub75_bottom.refresh_memory(panel_bottom, memory_bottom);
-    hub75_bottom.start_dma(memory_bottom);
 }
 
 fn is_valid_name(name: &str) -> bool {
