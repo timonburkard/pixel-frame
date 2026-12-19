@@ -35,7 +35,7 @@ Example display request (`PUT /api/display`, same shape as the `GET` response):
 
 ```json
 {
-  "album": "album-01",
+  "album": "album_01",
   "image": "image_0001.png"
 }
 ```

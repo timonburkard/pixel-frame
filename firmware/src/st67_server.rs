@@ -47,7 +47,7 @@ pub async fn serve(
     let mut response = [0u8; BUFFER_SIZE];
     let mut scratch = [0u8; BUFFER_SIZE];
     let mut current_album = [0u8; NAME_SIZE];
-    let mut current_album_len = copy_bytes(&mut current_album, b"album-01");
+    let mut current_album_len = copy_bytes(&mut current_album, b"album_01");
     let mut current_image = [0u8; NAME_SIZE];
     let mut current_image_len = copy_bytes(&mut current_image, b"image_0001.png");
 
