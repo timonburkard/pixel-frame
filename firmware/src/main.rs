@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-mod remote_image;
+mod image;
 mod sd_card;
 mod st67_http;
 pub mod st67_spi;
@@ -562,66 +562,30 @@ async fn query_connected_ssid(module: &mut st67_spi::St67Spi<'_>, ssid: &mut [u8
 #[embassy_executor::main]
 async fn main(_spawner: Spawner) {
     let peripherals = init_stm32();
+    let mut refresh_timer = Timer::new(peripherals.TIM6);
+    start_refresh_timer(&mut refresh_timer);
 
-    match sd_card::init(
+    let mut panel_top = Panel::new();
+    let mut panel_bottom = Panel::new();
+
+    match image::load(
         peripherals.SPI2,
         peripherals.PB13,
         peripherals.PB15,
         peripherals.PB14,
         peripherals.PB11,
+        &mut panel_top,
+        &mut panel_bottom,
     ) {
-        Ok(()) => {
+        Ok(_png_len) => {
             #[cfg(feature = "defmt")]
-            defmt::info!("SD card mounted");
+            defmt::info!("Loaded and decoded {}-byte PNG from SD card", _png_len);
         }
         Err(error) => {
             #[cfg(feature = "defmt")]
-            defmt::error!("SD card initialization failed: {:?}", error);
-        }
-    }
-
-    let mut st67_spi = st67_spi::St67Spi::new(
-        peripherals.SPI1,
-        peripherals.PA5,
-        peripherals.PA7,
-        peripherals.PA6,
-        peripherals.PD14,
-        peripherals.PE13,
-        peripherals.PE11,
-    );
-
-    st67_spi.power_on().await;
-
-    let mut has_wifi_ip = drain_st67_ready_messages(&mut st67_spi).await;
-
-    if !has_wifi_ip {
-        match wait_for_wifi_ip(&mut st67_spi).await {
-            Ok(()) => has_wifi_ip = true,
-            Err(error) => {
-                #[cfg(feature = "defmt")]
-                defmt::error!("Timed out waiting for ST67 Wi-Fi IP: {:?}", error);
-                #[cfg(not(feature = "defmt"))]
-                panic!("Timed out waiting for ST67 Wi-Fi IP: {:?}", error);
-            }
-        }
-    }
-
-    if has_wifi_ip {
-        let mut connected_ssid = [0; 32];
-        match query_connected_ssid(&mut st67_spi, &mut connected_ssid).await {
-            Ok(_ssid_len) => {
-                #[cfg(feature = "defmt")]
-                defmt::info!(
-                    "Connected to Wi-Fi SSID: {}",
-                    core::str::from_utf8(&connected_ssid[.._ssid_len]).unwrap_or("?")
-                );
-            }
-            Err(error) => {
-                #[cfg(feature = "defmt")]
-                defmt::error!("Failed to query connected Wi-Fi SSID: {:?}", error);
-                #[cfg(not(feature = "defmt"))]
-                panic!("Failed to query connected Wi-Fi SSID: {:?}", error);
-            }
+            defmt::error!("SD card image load failed: {:?}; using built-in test image", error);
+            #[cfg(feature = "defmt")]
+            test_image::load(&mut panel_top, &mut panel_bottom);
         }
     }
 
@@ -631,24 +595,6 @@ async fn main(_spawner: Spawner) {
     let mut hub75_top = Hub75::new(embassy_stm32::dma::Channel::new(peripherals.GPDMA1_CH0, Irqs), 0, GpioPort::G);
     let mut hub75_bottom = Hub75::new(embassy_stm32::dma::Channel::new(peripherals.GPDMA1_CH1, Irqs), 1, GpioPort::F);
 
-    let mut panel_top = Panel::new();
-    let mut panel_bottom = Panel::new();
-
-    match remote_image::load(&mut st67_spi, &mut panel_top, &mut panel_bottom).await {
-        Ok(_png_len) => {
-            #[cfg(feature = "defmt")]
-            defmt::info!("Downloaded and decoded {}-byte remote PNG", _png_len);
-        }
-        Err(error) => {
-            #[cfg(feature = "defmt")]
-            defmt::error!("Remote image load failed: {:?}; using built-in test image", error);
-            #[cfg(not(feature = "defmt"))]
-            panic!("Remote image load failed: {:?}", error);
-            #[cfg(feature = "defmt")]
-            test_image::load(&mut panel_top, &mut panel_bottom);
-        }
-    }
-
     let memory_top = unsafe { &mut *core::ptr::addr_of_mut!(SCAN_MEMORY_TOP) };
     hub75_top.refresh_memory(&panel_top, memory_top);
     hub75_top.start_dma(memory_top);
@@ -656,9 +602,6 @@ async fn main(_spawner: Spawner) {
     let memory_bottom = unsafe { &mut *core::ptr::addr_of_mut!(SCAN_MEMORY_BOTTOM) };
     hub75_bottom.refresh_memory(&panel_bottom, memory_bottom);
     hub75_bottom.start_dma(memory_bottom);
-
-    let mut refresh_timer = Timer::new(peripherals.TIM6);
-    start_refresh_timer(&mut refresh_timer);
 
     loop {
         cortex_m::asm::wfi();

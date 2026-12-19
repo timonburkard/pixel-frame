@@ -1,18 +1,37 @@
-use super::{HEIGHT, Panel, Rgb, WIDTH, st67_http, st67_spi::St67Spi};
+use embassy_stm32::{Peri, peripherals};
+
+use super::{HEIGHT, Panel, Rgb, WIDTH, sd_card};
 
 const DISPLAY_HEIGHT: usize = HEIGHT * 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Error {
-    Download(st67_http::Error),
+    SdCard(sd_card::Error),
     InvalidPng,
     WrongDimensions,
 }
 
-pub async fn load(module: &mut St67Spi<'_>, panel_top: &mut Panel, panel_bottom: &mut Panel) -> Result<usize, Error> {
-    let mut png_bytes = [0; st67_http::IMAGE_RESPONSE_CAPACITY];
-    let png_len = st67_http::download_png(module, &mut png_bytes).await.map_err(Error::Download)?;
+pub fn load(
+    spi: Peri<'_, peripherals::SPI2>,
+    sck: Peri<'_, peripherals::PB13>,
+    mosi: Peri<'_, peripherals::PB15>,
+    miso: Peri<'_, peripherals::PB14>,
+    cs: Peri<'_, peripherals::PB11>,
+    panel_top: &mut Panel,
+    panel_bottom: &mut Panel,
+) -> Result<usize, Error> {
+    let mut png_bytes = [0; 64 * 1024];
+    let png_len = sd_card::read_file(
+        spi,
+        sck,
+        mosi,
+        miso,
+        cs,
+        "image_0001.png",
+        &mut png_bytes,
+    )
+    .map_err(Error::SdCard)?;
 
     let header = minipng::decode_png_header(&png_bytes[..png_len]).map_err(|_| Error::InvalidPng)?;
     if header.width() as usize != WIDTH || header.height() as usize != DISPLAY_HEIGHT {
