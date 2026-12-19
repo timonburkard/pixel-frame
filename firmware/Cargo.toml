@@ -43,7 +43,8 @@ bench = false
 [profile.dev]
 debug = 2
 lto = false
-opt-level = 0
+# opt-level 0 overflows the ~50 KB stack left next to the HUB75 DMA buffers.
+opt-level = 1
 incremental = true
 
 [profile.release]

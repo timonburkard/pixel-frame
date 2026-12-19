@@ -80,6 +80,7 @@ pub struct Rgb {
     pub b: u8,
 }
 
+#[derive(Clone, Copy)]
 pub struct Panel {
     pixels: [[Rgb; WIDTH]; HEIGHT],
 }
@@ -201,7 +202,12 @@ impl Hub75 {
         assert_eq!(index, DMA_SCAN_WORDS);
     }
 
-    pub fn start_dma(&self, memory: &'static [u16; DMA_SCAN_WORDS]) {
+    pub fn stop_dma(&self) {
+        let channel = pac::GPDMA1.ch(self.dma_channel_index);
+        channel.cr().modify(|w| w.set_en(false));
+    }
+
+    pub fn start_dma(&self, memory: *const [u16; DMA_SCAN_WORDS]) {
         assert!(self.dma_channel_index < DMA_CHANNEL_COUNT);
         let lists = core::ptr::addr_of_mut!(DMA_LINKED_LISTS).cast::<[DmaLinkedListItem; DMA_DESCRIPTOR_COUNT]>();
         let list = unsafe { &mut *lists.add(self.dma_channel_index) };
@@ -211,7 +217,7 @@ impl Hub75 {
         for (index, item) in list.iter_mut().enumerate() {
             let start_word = index * DMA_MAX_DESCRIPTOR_WORDS;
             let chunk_words = (DMA_SCAN_WORDS - start_word).min(DMA_MAX_DESCRIPTOR_WORDS);
-            let source = unsafe { memory.as_ptr().add(start_word) };
+            let source = unsafe { memory.cast::<u16>().add(start_word) };
             let next_address = unsafe { list_ptr.add((index + 1) % DMA_DESCRIPTOR_COUNT) } as u32;
             assert_eq!(next_address >> 16, list_base_address >> 16);
             assert_eq!(next_address & 0b11, 0);

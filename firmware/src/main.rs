@@ -5,6 +5,7 @@ mod clock;
 mod hub75;
 mod image;
 mod sd_card;
+mod st67_server;
 pub mod st67_spi;
 #[allow(dead_code)]
 mod st67_wifi;
@@ -27,22 +28,43 @@ async fn main(_spawner: Spawner) {
     let mut refresh_timer = Timer::new(peripherals.TIM6);
     hub75::start_refresh_timer(&mut refresh_timer);
 
+    let mut st67_spi = st67_spi::St67Spi::new(
+        peripherals.SPI1,
+        peripherals.PA5,
+        peripherals.PA7,
+        peripherals.PA6,
+        peripherals.PD14,
+        peripherals.PE13,
+        peripherals.PE11,
+    );
+    st67_spi.power_on().await;
+    st67_wifi::drain_ready_messages(&mut st67_spi).await;
+    if let Err(error) = st67_wifi::wait_for_wifi_ip(&mut st67_spi).await {
+        #[cfg(feature = "defmt")]
+        defmt::error!("ST67 Wi-Fi IP timeout: {:?}", error);
+    }
+
     let mut panel_top = hub75::Panel::new();
     let mut panel_bottom = hub75::Panel::new();
 
-    match image::load(
-        sd_card::SdPins {
-            spi: peripherals.SPI2,
-            sck: peripherals.PB13,
-            mosi: peripherals.PB15,
-            miso: peripherals.PB14,
-            cs: peripherals.PB11,
-        },
-        "album-01",
-        "image_0002.png",
-        &mut panel_top,
-        &mut panel_bottom,
-    ) {
+    let mut sd_ctx = match sd_card::mount(sd_card::SdPins {
+        spi: peripherals.SPI2,
+        sck: peripherals.PB13,
+        mosi: peripherals.PB15,
+        miso: peripherals.PB14,
+        cs: peripherals.PB11,
+    }) {
+        Ok(ctx) => ctx,
+        Err(error) => {
+            #[cfg(feature = "defmt")]
+            defmt::error!("SD card mount failed: {:?}", error);
+            loop {
+                cortex_m::asm::wfi();
+            }
+        }
+    };
+
+    match image::load(&mut sd_ctx, "album-01", "image_0001.png", &mut panel_top, &mut panel_bottom) {
         Ok(png_len) => {
             #[cfg(feature = "defmt")]
             defmt::info!("Loaded and decoded {}-byte PNG from SD card", png_len);
@@ -63,13 +85,19 @@ async fn main(_spawner: Spawner) {
 
     let memory_top = hub75::scan_memory_top();
     hub75_top.refresh_memory(&panel_top, memory_top);
-    hub75_top.start_dma(memory_top);
+    hub75_top.start_dma(core::ptr::addr_of!(*memory_top));
 
     let memory_bottom = hub75::scan_memory_bottom();
     hub75_bottom.refresh_memory(&panel_bottom, memory_bottom);
-    hub75_bottom.start_dma(memory_bottom);
+    hub75_bottom.start_dma(core::ptr::addr_of!(*memory_bottom));
 
-    loop {
-        cortex_m::asm::wfi();
-    }
+    st67_server::serve(
+        &mut st67_spi,
+        &mut sd_ctx,
+        &mut panel_top,
+        &mut panel_bottom,
+        &mut hub75_top,
+        &mut hub75_bottom,
+    )
+    .await;
 }

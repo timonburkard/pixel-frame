@@ -9,7 +9,7 @@ use embassy_time::block_for;
 use embedded_hal::delay::DelayNs;
 use embedded_hal::spi::{Error as SpiErrorTrait, ErrorKind, ErrorType, Operation, SpiDevice};
 use embedded_sdmmc::{
-    LfnBuffer, Mode as SdMode, SdCard, ShortFileName, TimeSource, Timestamp, VolumeIdx, VolumeManager, sdcard::spi::AcquireOpts,
+    LfnBuffer, Mode as SdMode, RawVolume, SdCard, ShortFileName, TimeSource, Timestamp, VolumeIdx, VolumeManager, sdcard::spi::AcquireOpts,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -27,6 +27,11 @@ pub struct SdPins<'d> {
     pub mosi: Peri<'d, peripherals::PB15>,
     pub miso: Peri<'d, peripherals::PB14>,
     pub cs: Peri<'d, peripherals::PB11>,
+}
+
+pub struct SdContext<'d> {
+    volume_mgr: VolumeManager<SdCard<SdSpiDevice<'d>, BlockingDelay>, FixedClock, 4, 4, 1>,
+    volume: RawVolume,
 }
 
 #[derive(Debug)]
@@ -89,7 +94,7 @@ impl TimeSource for FixedClock {
     }
 }
 
-pub fn read_file(pins: SdPins<'_>, path: &str, output: &mut [u8]) -> Result<usize, Error> {
+pub fn mount(pins: SdPins<'_>) -> Result<SdContext<'_>, Error> {
     let mut config = Config::default();
     config.mode = Mode {
         polarity: Polarity::IdleLow,
@@ -98,23 +103,31 @@ pub fn read_file(pins: SdPins<'_>, path: &str, output: &mut [u8]) -> Result<usiz
     config.bit_order = BitOrder::MsbFirst;
     config.frequency = Hertz(400_000);
     config.miso_pull = Pull::Up;
-
     let spi = Spi::new_blocking(pins.spi, pins.sck, pins.mosi, pins.miso, config);
     let mut cs = Output::new(pins.cs, Level::High, Speed::VeryHigh);
     cs.set_high();
-
     let device = SdSpiDevice { spi, cs };
     let acquire_options = AcquireOpts {
         use_crc: false,
         ..Default::default()
     };
     let card = SdCard::new_with_options(device, BlockingDelay, acquire_options);
-
     card.num_bytes().map_err(|_| Error::Card)?;
-
     let volume_mgr = VolumeManager::new(card, FixedClock);
     let volume = volume_mgr.open_volume(VolumeIdx(0)).map_err(|_| Error::Volume)?;
-    let root = volume.open_root_dir().map_err(|_| Error::Volume)?;
+    let raw_volume = volume.to_raw_volume();
+    Ok(SdContext {
+        volume_mgr,
+        volume: raw_volume,
+    })
+}
+
+pub fn read_file(ctx: &mut SdContext<'_>, path: &str, output: &mut [u8]) -> Result<usize, Error> {
+    let root = ctx
+        .volume_mgr
+        .open_root_dir(ctx.volume)
+        .map_err(|_| Error::Volume)?
+        .to_directory(&ctx.volume_mgr);
     let mut current = root;
 
     let mut components = path.split('/');
@@ -163,5 +176,85 @@ pub fn read_file(pins: SdPins<'_>, path: &str, output: &mut [u8]) -> Result<usiz
         total += read;
     }
 
+    drop(file);
+    drop(current);
     Ok(total)
+}
+
+pub fn list_albums<F>(ctx: &mut SdContext<'_>, mut callback: F) -> Result<(), Error>
+where
+    F: FnMut(&str) -> ControlFlow<()>,
+{
+    let root = ctx
+        .volume_mgr
+        .open_root_dir(ctx.volume)
+        .map_err(|_| Error::Volume)?
+        .to_directory(&ctx.volume_mgr);
+    let albums = root.open_dir("albums").map_err(|_| Error::File)?;
+    let mut lfn_storage = [0u8; 256];
+    let mut lfn = LfnBuffer::new(&mut lfn_storage);
+
+    albums
+        .iterate_dir_lfn(&mut lfn, |entry, long_name| {
+            if entry.attributes.is_directory() {
+                if let Some(name) = long_name {
+                    if name != "." && name != ".." {
+                        return callback(name);
+                    }
+                } else {
+                    let base = entry.name.base_name();
+                    let mut short_name = [0u8; 13];
+                    if base.len() <= short_name.len() {
+                        short_name[..base.len()].copy_from_slice(base);
+                        for byte in &mut short_name[..base.len()] {
+                            *byte = byte.to_ascii_lowercase();
+                        }
+                        if let Ok(name) = core::str::from_utf8(&short_name[..base.len()])
+                            && name != "."
+                            && name != ".."
+                        {
+                            return callback(name);
+                        }
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        })
+        .map_err(|_| Error::File)
+}
+
+pub fn list_images<F>(ctx: &mut SdContext<'_>, album: &str, mut callback: F) -> Result<(), Error>
+where
+    F: FnMut(&str) -> ControlFlow<()>,
+{
+    let root = ctx
+        .volume_mgr
+        .open_root_dir(ctx.volume)
+        .map_err(|_| Error::Volume)?
+        .to_directory(&ctx.volume_mgr);
+    let albums = root.open_dir("albums").map_err(|_| Error::File)?;
+    let album_dir = albums.open_dir(album).map_err(|_| Error::File)?;
+    let mut lfn_storage = [0u8; 256];
+    let mut lfn = LfnBuffer::new(&mut lfn_storage);
+
+    album_dir
+        .iterate_dir_lfn(&mut lfn, |entry, long_name| {
+            if !entry.attributes.is_directory()
+                && let Some(name) = long_name
+            {
+                let bytes = name.as_bytes();
+                if bytes.len() >= 4 {
+                    let suffix = &bytes[bytes.len() - 4..];
+                    let suffix_matches = suffix
+                        .iter()
+                        .zip(b".png".iter())
+                        .all(|(left, right)| left.eq_ignore_ascii_case(right));
+                    if suffix_matches {
+                        return callback(name);
+                    }
+                }
+            }
+            ControlFlow::Continue(())
+        })
+        .map_err(|_| Error::File)
 }
