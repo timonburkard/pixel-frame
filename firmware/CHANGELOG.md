@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.4.0] -- 2026-12-20
+
+### Added
+
+- [api] added GET/PUT `settings` endpoint: `"playback"` mode, "interval" [s]
+- [api] added GET `albums/<ALBUM>/<IMAGE>` endpoint to retrieve PNGs
+- [api] added POST `albums` endpoint to create new albums
+- [api] added POST `albums/<ALBUM>` endpoint to upload new images
+- [ui]  added new endpoints
+- [gen] harmonized files to short filenames (8.3) and UPPER CASE due to `embedded-sdmmc` library
+
 ## [v0.3.0] -- 2026-12-19
 
 ### Added

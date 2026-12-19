@@ -3,7 +3,7 @@
 [package]
 edition = "2024"
 name = "pixel-frame"
-version = "0.3.0"
+version = "0.4.0"
 
 [dependencies]
 cortex-m = { version = "0.7.9", features = [
