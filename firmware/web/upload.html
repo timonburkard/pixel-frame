@@ -59,6 +59,7 @@
     </p>
     <p>Images are cropped to a square in the middle and scaled to 128 x 128 pixels.</p>
     <div id="gallery"></div>
+    <p id="more"></p>
 
     <pre id="result"></pre>
 
@@ -71,6 +72,9 @@
         const album = document.getElementById('album');
         const files = document.getElementById('files');
         const gallery = document.getElementById('gallery');
+        const more = document.getElementById('more');
+        // Thumbnails load slowly over the frame's Wi-Fi link, so only the first ones are shown.
+        const GALLERY_LIMIT = 5;
         const result = document.getElementById('result');
 
         // Same order as the firmware's playback: case-insensitive, numbers compared by value.
@@ -101,9 +105,11 @@
             const version = ++galleryVersion;
             const albumName = album.value;
             gallery.replaceChildren();
+            more.textContent = '';
             if (!albumName) return;
-            const { images } = await getJson('/api/albums/' + encodeURIComponent(albumName));
+            const { images, count } = await getJson(`/api/albums/${encodeURIComponent(albumName)}?limit=${GALLERY_LIMIT}`);
             if (version !== galleryVersion) return;
+            more.textContent = count > images.length ? `Showing ${images.length} of ${count} images.` : '';
             for (const name of images.sort(byName)) gallery.append(thumbnail(name));
             for (const img of gallery.children) {
                 const response = await request(imagePath(albumName, img.alt));

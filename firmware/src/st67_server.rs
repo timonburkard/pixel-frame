@@ -14,6 +14,8 @@ const NAME_SIZE: usize = 128;
 const IMAGE_CACHE_HEADER: &[u8] = b"Cache-Control: max-age=600\r\n";
 // Bounds the work per request or playback step when images fail to load (random mode may repeat candidates).
 const MAX_LOAD_ATTEMPTS: usize = 16;
+// Largest `?limit=` for image lists; each kept name needs NAME_SIZE bytes of stack.
+const MAX_LIST_LIMIT: usize = 8;
 // A request whose data stops arriving is answered with 408 and dropped after this time.
 const INCOMPLETE_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 // Sent in DHCP requests; at most 32 characters.
@@ -597,7 +599,11 @@ fn handle_request(
     let line_end = find(request, b"\r\n").unwrap_or(request.len());
     let mut parts = request[..line_end].split(|byte| *byte == b' ');
     let method = parts.next().unwrap_or(&[]);
-    let path = parts.next().unwrap_or(&[]);
+    let target = parts.next().unwrap_or(&[]);
+    let (path, query) = match target.iter().position(|byte| *byte == b'?') {
+        Some(question_mark) => (&target[..question_mark], &target[question_mark + 1..]),
+        None => (target, &[][..]),
+    };
     #[cfg(feature = "defmt")]
     defmt::info!(
         "ST67 HTTP request: {} {}",
@@ -615,14 +621,27 @@ fn handle_request(
         let mut body = [0u8; BUFFER_SIZE];
         let mut body_len = append_text(&mut body, 0, b"{\"albums\":[");
         let mut first = true;
+        let mut overflow = false;
         let _ = sd_card::list_albums(sd_ctx, |album| {
+            if body_len + json_list_room(album.as_bytes()) > body.len() {
+                overflow = true;
+                return ControlFlow::Break(());
+            }
             if !first {
                 body_len = append_byte(&mut body, body_len, b',');
             }
             body_len = append_json_string(&mut body, body_len, album.as_bytes());
             first = false;
-            ControlFlow::<()>::Continue(())
+            ControlFlow::Continue(())
         });
+        if overflow {
+            return http_response(
+                response,
+                b"500 Internal Server Error",
+                b"application/json",
+                br#"{"status":"too_many_albums"}"#,
+            );
+        }
         body_len = append_text(&mut body, body_len, b"]}");
         return http_response(response, b"200 OK", b"application/json", &body[..body_len]);
     }
@@ -681,21 +700,16 @@ fn handle_request(
                 Err(_) => http_response(response, b"404 Not Found", b"text/plain", b"not found"),
             };
         }
-        let mut body = [0u8; BUFFER_SIZE];
-        let mut body_len = append_text(&mut body, 0, b"{\"album\":");
-        body_len = append_json_string(&mut body, body_len, album.as_bytes());
-        body_len = append_text(&mut body, body_len, b",\"images\":[");
-        let mut first = true;
-        let _ = sd_card::list_images(sd_ctx, album, |name| {
-            if !first {
-                body_len = append_byte(&mut body, body_len, b',');
-            }
-            body_len = append_json_string(&mut body, body_len, name.as_bytes());
-            first = false;
-            ControlFlow::<()>::Continue(())
-        });
-        body_len = append_text(&mut body, body_len, b"]}");
-        return http_response(response, b"200 OK", b"application/json", &body[..body_len]);
+        return match query_limit(query) {
+            None => list_all_images(response, sd_ctx, album),
+            Some(Some(limit)) if (1..=MAX_LIST_LIMIT).contains(&limit) => list_first_images(response, sd_ctx, album, limit),
+            Some(_) => http_response(
+                response,
+                b"400 Bad Request",
+                b"application/json",
+                br#"{"status":"bad_request","reason":"limit must be 1 to 8"}"#,
+            ),
+        };
     }
     if path == b"/api/display" {
         if method == b"GET" {
@@ -881,6 +895,100 @@ fn next_upload_name<'a>(sd_ctx: &mut sd_card::SdContext<'_>, album: &str, output
     }
     len = append_text(output, len, b".PNG");
     core::str::from_utf8(&output[..len]).ok()
+}
+
+/// Space needed for a name in a JSON list, with quotes, a comma, the closing brackets and worst-case escapes.
+fn json_list_room(name: &[u8]) -> usize {
+    name.len() * 6 + 8
+}
+
+/// Returns `Some(limit)` if the query contains `limit=...` (`Some(None)` if it is not a number), else `None`.
+fn query_limit(query: &[u8]) -> Option<Option<usize>> {
+    query
+        .split(|byte| *byte == b'&')
+        .find_map(|pair| pair.strip_prefix(b"limit="))
+        .map(parse_decimal)
+}
+
+/// `GET /api/albums/<album>`: all images in directory order, `{"album":...,"images":[...],"count":N}`.
+/// Fails instead of truncating if the list does not fit into the response; use `?limit=` for large albums.
+fn list_all_images(response: &mut [u8], sd_ctx: &mut sd_card::SdContext<'_>, album: &str) -> Reply {
+    let mut body = [0u8; BUFFER_SIZE];
+    let mut body_len = append_text(&mut body, 0, b"{\"album\":");
+    body_len = append_json_string(&mut body, body_len, album.as_bytes());
+    body_len = append_text(&mut body, body_len, b",\"images\":[");
+    let mut count = 0;
+    let mut overflow = false;
+    let _ = sd_card::list_images(sd_ctx, album, |name| {
+        // Room for the name and the closing `],"count":N}`.
+        if body_len + json_list_room(name.as_bytes()) + 16 > body.len() {
+            overflow = true;
+            return ControlFlow::Break(());
+        }
+        if count != 0 {
+            body_len = append_byte(&mut body, body_len, b',');
+        }
+        body_len = append_json_string(&mut body, body_len, name.as_bytes());
+        count += 1;
+        ControlFlow::Continue(())
+    });
+    if overflow {
+        return http_response(
+            response,
+            b"500 Internal Server Error",
+            b"application/json",
+            br#"{"status":"too_many_images","reason":"use ?limit="}"#,
+        );
+    }
+    body_len = append_text(&mut body, body_len, b"],\"count\":");
+    body_len = append_decimal(&mut body, body_len, count);
+    body_len = append_byte(&mut body, body_len, b'}');
+    http_response(response, b"200 OK", b"application/json", &body[..body_len])
+}
+
+/// `GET /api/albums/<album>?limit=N`: the first `limit` images in playback order and the total `count`.
+/// Keeps only the smallest names while scanning, so it works for albums of any size.
+fn list_first_images(response: &mut [u8], sd_ctx: &mut sd_card::SdContext<'_>, album: &str, limit: usize) -> Reply {
+    let mut names = [[0u8; NAME_SIZE]; MAX_LIST_LIMIT];
+    let mut lens = [0usize; MAX_LIST_LIMIT];
+    let mut kept = 0;
+    let mut count = 0;
+    let _ = sd_card::list_images(sd_ctx, album, |name| {
+        count += 1;
+        let name = name.as_bytes();
+        if name.len() > NAME_SIZE {
+            return ControlFlow::<()>::Continue(());
+        }
+        let position = (0..kept)
+            .find(|&index| playback::compare_names(name, &names[index][..lens[index]]).is_lt())
+            .unwrap_or(kept);
+        if position < limit {
+            // Shift the larger names up; the largest falls off once `limit` names are kept.
+            let last = if kept < limit { kept } else { limit - 1 };
+            for index in (position..last).rev() {
+                names[index + 1] = names[index];
+                lens[index + 1] = lens[index];
+            }
+            names[position][..name.len()].copy_from_slice(name);
+            lens[position] = name.len();
+            kept = (kept + 1).min(limit);
+        }
+        ControlFlow::Continue(())
+    });
+    let mut body = [0u8; BUFFER_SIZE];
+    let mut body_len = append_text(&mut body, 0, b"{\"album\":");
+    body_len = append_json_string(&mut body, body_len, album.as_bytes());
+    body_len = append_text(&mut body, body_len, b",\"images\":[");
+    for index in 0..kept {
+        if index != 0 {
+            body_len = append_byte(&mut body, body_len, b',');
+        }
+        body_len = append_json_string(&mut body, body_len, &names[index][..lens[index]]);
+    }
+    body_len = append_text(&mut body, body_len, b"],\"count\":");
+    body_len = append_decimal(&mut body, body_len, count);
+    body_len = append_byte(&mut body, body_len, b'}');
+    http_response(response, b"200 OK", b"application/json", &body[..body_len])
 }
 
 fn is_png_name(name: &str) -> bool {

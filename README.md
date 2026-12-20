@@ -75,6 +75,10 @@ Because only 8.3 names can be created (see [File names](#file-names)):
 - **Albums** (`POST /api/albums`): names have 1 to 8 characters (`A-Z`, `0-9`, `_`, `-`). It returns `201`, `409` if the album exists, or `400` for invalid names.
 - **Images** (`POST /api/albums/<ALBUM>`, body: the PNG file): the image must be a 128 x 128 PNG of at most 64 KB. The frame names it `IMG_NNNN.PNG`, continuing after the highest number at the end of any image name in the album, and returns `201` with `{"status":"ok","image":"IMG_0001.PNG"}`. It returns `400` for invalid images, `404` if the album does not exist, and `413` for files that are too large.
 
+### Image lists
+
+`GET /api/albums/<ALBUM>` returns `{"album":"ALBUM_01","images":[...],"count":N}`. With `?limit=N` (1 to 8), `images` holds only the first `N` images in playback order, while `count` is still the total; the web pages use this for their galleries. Without `limit`, the full list is returned in directory order; if it does not fit into the frame's 2 KB response buffer (about 130 names), the request fails with `500` and `{"status":"too_many_images"}`.
+
 ### Display
 
 Example display request (`PUT /api/display`, same shape as the `GET` response):
