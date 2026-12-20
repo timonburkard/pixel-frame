@@ -789,11 +789,25 @@ fn create_album(response: &mut [u8], sd_ctx: &mut sd_card::SdContext<'_>, body: 
     });
     let name = match (parsed, name_len) {
         (Some(()), Some(len)) if len <= name_buffer.len() && is_new_album_name(&name_buffer[..len]) => &name_buffer[..len],
-        _ => return http_response(response, b"400 Bad Request", b"application/json", br#"{"status":"bad_request"}"#),
+        (Some(()), Some(_)) => {
+            return http_response(
+                response,
+                b"400 Bad Request",
+                b"application/json",
+                br#"{"status":"bad_request","reason":"name must have 1 to 8 characters: A-Z, 0-9, _ or -"}"#,
+            );
+        }
+        _ => {
+            return http_response(
+                response,
+                b"400 Bad Request",
+                b"application/json",
+                br#"{"status":"bad_request","reason":"body must be {\"name\": \"...\"}"}"#,
+            );
+        }
     };
-    let Ok(name) = core::str::from_utf8(name) else {
-        return http_response(response, b"400 Bad Request", b"application/json", br#"{"status":"bad_request"}"#);
-    };
+    // Only ASCII bytes pass `is_new_album_name`.
+    let name = core::str::from_utf8(name).unwrap_or_default();
     match sd_card::create_album(sd_ctx, name) {
         Ok(()) => http_response(response, b"201 Created", b"application/json", br#"{"status":"ok"}"#),
         Err(sd_card::Error::AlreadyExists) => http_response(response, b"409 Conflict", b"application/json", br#"{"status":"exists"}"#),
