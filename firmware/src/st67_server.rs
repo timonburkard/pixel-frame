@@ -174,7 +174,7 @@ pub async fn serve(
         hub75_top,
         hub75_bottom,
     };
-    let mut selection = Selection::new(b"ALBUM_01", b"IMG_0001.PNG");
+    let mut selection = Selection::new(b"BEISPIEL", b"IMG_0001.PNG");
     let mut player = playback::Player::new(playback::Settings::load(sd_ctx));
     let mut large_body: Option<LargeBody> = None;
     // Link of the request being received, and when its data was last read.
