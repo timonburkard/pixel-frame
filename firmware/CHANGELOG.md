@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [v0.5.0] -- 2026-12-20
+
+### Added
+
+- [api] added `?limit` to `albums/<ALBUM>`
+
+### Changed
+
+- [sd] changed frequency from 400 kHz to 20 MHz
+- [ui] ensured orientation of image previews is the same as on the frame
+
 ## [v0.4.0] -- 2026-12-20
 
 ### Added
