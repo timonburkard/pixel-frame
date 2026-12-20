@@ -12,6 +12,9 @@ use embedded_sdmmc::{
     LfnBuffer, Mode as SdMode, RawVolume, SdCard, ShortFileName, TimeSource, Timestamp, VolumeIdx, VolumeManager, sdcard::spi::AcquireOpts,
 };
 
+/// SPI clock after the card is initialized. SPI2 runs from 160 MHz with power-of-two dividers.
+const SPI_FREQUENCY_HZ: u32 = 20_000_000;
+
 /// Directory with one subdirectory per album. Like all names the frame creates, it is an upper-case 8.3 name.
 pub const ALBUMS_DIRECTORY: &str = "ALBUMS";
 
@@ -117,6 +120,9 @@ pub fn mount(pins: SdPins<'_>) -> Result<SdContext<'_>, Error> {
     };
     let card = SdCard::new_with_options(device, BlockingDelay, acquire_options);
     card.num_bytes().map_err(|_| Error::Card)?;
+    // Initialization must run at 400 kHz or less; afterwards SPI mode allows up to 25 MHz.
+    config.frequency = Hertz(SPI_FREQUENCY_HZ);
+    card.spi(|device| device.spi.set_config(&config)).map_err(|_| Error::Card)?;
     let volume_mgr = VolumeManager::new(card, FixedClock);
     let volume = volume_mgr.open_volume(VolumeIdx(0)).map_err(|_| Error::Volume)?;
     let raw_volume = volume.to_raw_volume();
