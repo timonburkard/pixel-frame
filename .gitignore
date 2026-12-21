@@ -6,3 +6,12 @@
 # Firmware
 firmware/target/
 firmware/tests/api/target/
+
+# Hardware (KiCad)
+hardware/output/
+hardware/*-backups/
+hardware/.history/
+hardware/*.kicad_prl
+hardware/*.lck
+hardware/fp-info-cache
+hardware/~*

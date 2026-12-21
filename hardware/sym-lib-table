@@ -1,0 +1,4 @@
+(sym_lib_table
+	(version 7)
+	(lib (name "pixel-frame")(type "KiCad")(uri "${KIPRJMOD}/pixel-frame.kicad_sym")(options "")(descr "pixel-frame project symbols"))
+)

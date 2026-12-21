@@ -31,8 +31,8 @@ The ST67W611M1 module uses SPI1 with a separate active-high chip select and two 
 | MISO       | PA6           | CN12-13             | CN5-5 (D12/MISO)     |
 | MOSI       | PA7           | CN12-15             | CN5-4 (D11/MOSI)     |
 | CS         | PD14          | CN12-46             | CN5-3 (D10/CS)       |
-| CHIP_EN    | TBD           | TBD                 | CN9-6 (D5)           |
-| SPI_RDY    | TBD           | TBD                 | CN9-4 (D3)           |
+| CHIP_EN    | PE11          | CN12-56             | CN9-6 (D5)           |
+| SPI_RDY    | PE13          | CN12-55             | CN9-4 (D3)           |
 
 ### Top panel
 
