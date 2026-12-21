@@ -25,3 +25,13 @@ jobs:
       - name: Build firmware
         working-directory: firmware
         run: cargo build --release
+      - name: Install Rust for API tests
+        uses: dtolnay/rust-toolchain@1.92.0
+        with:
+          components: clippy, rustfmt
+      - name: Check API tests formatting
+        working-directory: firmware/tests/api
+        run: cargo fmt -- --check
+      - name: Run Clippy on API tests
+        working-directory: firmware/tests/api
+        run: cargo clippy --all-targets -- -D warnings

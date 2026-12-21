@@ -112,6 +112,10 @@ Both members are optional in a request; omitted ones keep their value. Changes a
 
 The settings are saved in `SETTINGS.TXT` in the SD card's root directory (same JSON format) and loaded at startup. If the file is missing or invalid, `sequential` with `5` seconds is used.
 
+## Tests
+
+The API can be tested against a running frame with the tests in [firmware/tests/api](firmware/tests/api/README.md).
+
 ## Documentation
 
 - [Datasheets](docs/datasheets.md)
