@@ -170,6 +170,24 @@ impl Player {
         }
     }
 
+    /// Writes the album and image to show next across every album.
+    pub fn pick_all(
+        &mut self,
+        sd_ctx: &mut sd_card::SdContext<'_>,
+        current_album: Option<&[u8]>,
+        current_image: Option<&[u8]>,
+        album_output: &mut [u8],
+        image_output: &mut [u8],
+    ) -> Option<(usize, usize)> {
+        match self.settings.playback {
+            Playback::Random => {
+                let random = self.next_random();
+                random_all_image(sd_ctx, current_album, current_image, random, album_output, image_output)
+            }
+            Playback::Off | Playback::Sequential => next_all_image(sd_ctx, current_album, current_image, album_output, image_output),
+        }
+    }
+
     /// xorshift32, mixed with the current time so that the sequence differs between boots.
     fn next_random(&mut self) -> u32 {
         let mut state = self.random_state ^ Instant::now().as_ticks() as u32;
@@ -215,6 +233,141 @@ pub fn next_image(sd_ctx: &mut sd_card::SdContext<'_>, album: &str, after: Optio
         output[..len].copy_from_slice(&first[..len]);
         Some(len)
     })
+}
+
+const MAX_ALL_ALBUMS: usize = 32;
+
+fn list_album_names(sd_ctx: &mut sd_card::SdContext<'_>) -> Option<([[u8; 128]; MAX_ALL_ALBUMS], [usize; MAX_ALL_ALBUMS], usize)> {
+    let mut names = [[0u8; 128]; MAX_ALL_ALBUMS];
+    let mut lengths = [0usize; MAX_ALL_ALBUMS];
+    let mut count = 0usize;
+    sd_card::list_albums(sd_ctx, |album| {
+        let album = album.as_bytes();
+        if count < MAX_ALL_ALBUMS && album.len() <= 128 {
+            names[count][..album.len()].copy_from_slice(album);
+            lengths[count] = album.len();
+            count += 1;
+        }
+        ControlFlow::Continue(())
+    })
+    .ok()?;
+    Some((names, lengths, count))
+}
+
+/// Writes the next album/image pair across all albums. Pair order is album name, then image name.
+pub fn next_all_image(
+    sd_ctx: &mut sd_card::SdContext<'_>,
+    after_album: Option<&[u8]>,
+    after_image: Option<&[u8]>,
+    album_output: &mut [u8],
+    image_output: &mut [u8],
+) -> Option<(usize, usize)> {
+    let (names, lengths, count) = list_album_names(sd_ctx)?;
+    let mut first_album = [0u8; 128];
+    let mut first_image = [0u8; 128];
+    let mut first = None;
+    let mut next = None;
+
+    for index in 0..count {
+        let album = &names[index][..lengths[index]];
+        if album.len() > album_output.len() {
+            continue;
+        }
+        let album = core::str::from_utf8(album).ok()?;
+        let _ = sd_card::list_images(sd_ctx, album, |image| {
+            let image = image.as_bytes();
+            if image.len() > image_output.len() {
+                return ControlFlow::Continue(());
+            }
+            let candidate_first = first.is_none_or(|(album_len, image_len): (usize, usize)| {
+                compare_album_image(album.as_bytes(), image, &first_album[..album_len], &first_image[..image_len]).is_lt()
+            });
+            if candidate_first {
+                first_album[..album.len()].copy_from_slice(album.as_bytes());
+                first_image[..image.len()].copy_from_slice(image);
+                first = Some((album.len(), image.len()));
+            }
+            if let (Some(after_album), Some(after_image)) = (after_album, after_image)
+                && compare_album_image(album.as_bytes(), image, after_album, after_image).is_gt()
+                && next.is_none_or(|(album_len, image_len): (usize, usize)| {
+                    compare_album_image(album.as_bytes(), image, &album_output[..album_len], &image_output[..image_len]).is_lt()
+                })
+            {
+                album_output[..album.len()].copy_from_slice(album.as_bytes());
+                image_output[..image.len()].copy_from_slice(image);
+                next = Some((album.len(), image.len()));
+            }
+            ControlFlow::Continue(())
+        });
+    }
+
+    if let Some((album_len, image_len)) = next {
+        Some((album_len, image_len))
+    } else {
+        let (album_len, image_len) = first?;
+        album_output[..album_len].copy_from_slice(&first_album[..album_len]);
+        image_output[..image_len].copy_from_slice(&first_image[..image_len]);
+        Some((album_len, image_len))
+    }
+}
+
+fn compare_album_image(left_album: &[u8], left_image: &[u8], right_album: &[u8], right_image: &[u8]) -> Ordering {
+    compare_names(left_album, right_album).then_with(|| compare_names(left_image, right_image))
+}
+
+fn random_all_image(
+    sd_ctx: &mut sd_card::SdContext<'_>,
+    exclude_album: Option<&[u8]>,
+    exclude_image: Option<&[u8]>,
+    random: u32,
+    album_output: &mut [u8],
+    image_output: &mut [u8],
+) -> Option<(usize, usize)> {
+    let (names, lengths, count) = list_album_names(sd_ctx)?;
+    let mut candidates = 0usize;
+    for index in 0..count {
+        let album = core::str::from_utf8(&names[index][..lengths[index]]).ok()?;
+        let _ = sd_card::list_images(sd_ctx, album, |image| {
+            let image = image.as_bytes();
+            if album.len() <= album_output.len()
+                && image.len() <= image_output.len()
+                && !(exclude_album == Some(album.as_bytes()) && exclude_image == Some(image))
+            {
+                candidates += 1;
+            }
+            ControlFlow::Continue(())
+        });
+    }
+    if candidates == 0 {
+        return None;
+    }
+
+    let mut remaining = random as usize % candidates;
+    for index in 0..count {
+        let album = core::str::from_utf8(&names[index][..lengths[index]]).ok()?;
+        let mut picked = None;
+        let _ = sd_card::list_images(sd_ctx, album, |image| {
+            let image = image.as_bytes();
+            if album.len() > album_output.len()
+                || image.len() > image_output.len()
+                || (exclude_album == Some(album.as_bytes()) && exclude_image == Some(image))
+            {
+                return ControlFlow::Continue(());
+            }
+            if remaining == 0 {
+                album_output[..album.len()].copy_from_slice(album.as_bytes());
+                image_output[..image.len()].copy_from_slice(image);
+                picked = Some((album.len(), image.len()));
+                return ControlFlow::Break(());
+            }
+            remaining -= 1;
+            ControlFlow::Continue(())
+        });
+        if let Some(pair) = picked {
+            return Some(pair);
+        }
+    }
+    None
 }
 
 /// Writes the name of a random image of `album` other than `exclude` into `output` and returns its length.
