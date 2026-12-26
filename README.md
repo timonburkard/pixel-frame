@@ -92,6 +92,8 @@ Example display request (`PUT /api/display`, same shape as the `GET` response):
 
 `image` is optional; without it, the album's first image is shown (a random one in `random` playback). Images are ordered by name, case-insensitively and with numbers compared by value (`IMG_2.PNG` before `IMG_10.PNG`).
 
+To play images from every album, use `{"album":"*"}`. The wildcard cannot be combined with `image`, and it advances across all albums using the configured playback mode.
+
 ### Settings
 
 Example settings request (`PUT /api/settings`, same shape as the `GET` response):

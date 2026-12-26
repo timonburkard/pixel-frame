@@ -55,6 +55,8 @@ impl Display<'_> {
 struct Selection {
     album: [u8; NAME_SIZE],
     album_len: usize,
+    actual_album: [u8; NAME_SIZE],
+    actual_album_len: usize,
     image: [u8; NAME_SIZE],
     image_len: usize,
     /// When the playback interval for the current image started.
@@ -66,6 +68,8 @@ impl Selection {
         let mut selection = Self {
             album: [0; NAME_SIZE],
             album_len: 0,
+            actual_album: [0; NAME_SIZE],
+            actual_album_len: 0,
             image: [0; NAME_SIZE],
             image_len: 0,
             shown_at: Instant::now(),
@@ -76,6 +80,14 @@ impl Selection {
 
     fn set(&mut self, album: &[u8], image: &[u8]) {
         self.album_len = copy_bytes(&mut self.album, album);
+        self.actual_album_len = copy_bytes(&mut self.actual_album, album);
+        self.image_len = copy_bytes(&mut self.image, image);
+        self.shown_at = Instant::now();
+    }
+
+    fn set_all(&mut self, actual_album: &[u8], image: &[u8]) {
+        self.album_len = copy_bytes(&mut self.album, b"*");
+        self.actual_album_len = copy_bytes(&mut self.actual_album, actual_album);
         self.image_len = copy_bytes(&mut self.image, image);
         self.shown_at = Instant::now();
     }
@@ -86,6 +98,10 @@ impl Selection {
 
     fn image(&self) -> &[u8] {
         &self.image[..self.image_len]
+    }
+
+    fn actual_album(&self) -> &[u8] {
+        &self.actual_album[..self.actual_album_len]
     }
 }
 
@@ -127,6 +143,58 @@ fn show_next_image(
     None
 }
 
+/// Shows the next album/image pair across every album, skipping images that fail to load.
+fn show_next_all_image(
+    sd_ctx: &mut sd_card::SdContext<'_>,
+    display: &mut Display<'_>,
+    player: &mut playback::Player,
+    after_album: Option<&[u8]>,
+    after_image: Option<&[u8]>,
+    shown_album: &mut [u8; NAME_SIZE],
+    shown_image: &mut [u8; NAME_SIZE],
+) -> Option<(usize, usize)> {
+    let mut position_album = [0u8; NAME_SIZE];
+    let mut position_image = [0u8; NAME_SIZE];
+    let mut position_album_len = after_album.map(|album| copy_bytes(&mut position_album, album));
+    let mut position_image_len = after_image.map(|image| copy_bytes(&mut position_image, image));
+    let mut first_tried_album = [0u8; NAME_SIZE];
+    let mut first_tried_image = [0u8; NAME_SIZE];
+    let mut first_tried = None;
+    for _ in 0..MAX_LOAD_ATTEMPTS {
+        let (album_len, image_len) = player.pick_all(
+            sd_ctx,
+            position_album_len.map(|len| &position_album[..len]),
+            position_image_len.map(|len| &position_image[..len]),
+            shown_album,
+            shown_image,
+        )?;
+        let album = core::str::from_utf8(&shown_album[..album_len]).ok()?;
+        let image = core::str::from_utf8(&shown_image[..image_len]).ok()?;
+        if after_album.is_some_and(|after| after == &shown_album[..album_len])
+            && after_image.is_some_and(|after| after == &shown_image[..image_len])
+        {
+            return None;
+        }
+        if first_tried.is_some_and(|(album_len, image_len): (usize, usize)| {
+            first_tried_album[..album_len] == shown_album[..album_len] && first_tried_image[..image_len] == shown_image[..image_len]
+        }) {
+            return None;
+        }
+        if first_tried.is_none() {
+            first_tried_album[..album_len].copy_from_slice(&shown_album[..album_len]);
+            first_tried_image[..image_len].copy_from_slice(&shown_image[..image_len]);
+            first_tried = Some((album_len, image_len));
+        }
+        if image::load(sd_ctx, album, image, display.panel_top, display.panel_bottom).is_ok() {
+            display.refresh();
+            return Some((album_len, image_len));
+        }
+        position_album_len = Some(copy_bytes(&mut position_album, &shown_album[..album_len]));
+        position_image_len = Some(copy_bytes(&mut position_image, &shown_image[..image_len]));
+    }
+    None
+}
+
 /// Advances to the next image of the current album once the playback interval has passed.
 fn advance_playback(
     sd_ctx: &mut sd_card::SdContext<'_>,
@@ -135,6 +203,23 @@ fn advance_playback(
     selection: &mut Selection,
 ) {
     if player.settings.playback == playback::Playback::Off || selection.shown_at.elapsed() < player.settings.interval {
+        return;
+    }
+    if selection.album() == b"*" {
+        let mut shown_album = [0u8; NAME_SIZE];
+        let mut shown_image = [0u8; NAME_SIZE];
+        match show_next_all_image(
+            sd_ctx,
+            display,
+            player,
+            Some(selection.actual_album()),
+            Some(selection.image()),
+            &mut shown_album,
+            &mut shown_image,
+        ) {
+            Some((album_len, image_len)) => selection.set_all(&shown_album[..album_len], &shown_image[..image_len]),
+            None => selection.shown_at = Instant::now(),
+        }
         return;
     }
     let mut album = [0u8; NAME_SIZE];
@@ -735,19 +820,33 @@ fn handle_request(
             Some((album, image_name)) if is_valid_name(album) && image_name.is_none_or(is_valid_name) => (album, image_name),
             _ => return http_response(response, b"400 Bad Request", b"application/json", br#"{"status":"bad_request"}"#),
         };
+        if album == "*" && image_name.is_some() {
+            return http_response(response, b"400 Bad Request", b"application/json", br#"{"status":"bad_request"}"#);
+        }
         let mut first_image = [0u8; NAME_SIZE];
-        let shown = match image_name {
-            Some(image_name) => image::load(sd_ctx, album, image_name, display.panel_top, display.panel_bottom)
-                .is_ok()
-                .then(|| {
-                    display.refresh();
-                    image_name.as_bytes()
-                }),
-            None => show_next_image(sd_ctx, display, player, album, None, &mut first_image).map(|len| &first_image[..len]),
+        let mut all_album = [0u8; NAME_SIZE];
+        let shown = if album == "*" {
+            show_next_all_image(sd_ctx, display, player, None, None, &mut all_album, &mut first_image)
+                .map(|(album_len, image_len)| (&all_album[..album_len], &first_image[..image_len]))
+        } else {
+            match image_name {
+                Some(image_name) => image::load(sd_ctx, album, image_name, display.panel_top, display.panel_bottom)
+                    .is_ok()
+                    .then(|| {
+                        display.refresh();
+                        (album.as_bytes(), image_name.as_bytes())
+                    }),
+                None => show_next_image(sd_ctx, display, player, album, None, &mut first_image)
+                    .map(|len| (album.as_bytes(), &first_image[..len])),
+            }
         };
         return match shown {
-            Some(image_name) => {
-                selection.set(album.as_bytes(), image_name);
+            Some((shown_album, image_name)) => {
+                if album == "*" {
+                    selection.set_all(shown_album, image_name);
+                } else {
+                    selection.set(album.as_bytes(), image_name);
+                }
                 http_response(response, b"200 OK", b"application/json", br#"{"status":"ok"}"#)
             }
             None => http_response(response, b"404 Not Found", b"application/json", br#"{"status":"not_found"}"#),

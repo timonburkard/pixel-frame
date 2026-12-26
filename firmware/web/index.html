@@ -109,7 +109,7 @@
         async function loadAlbums() {
             const { albums } = await getJson('/api/albums');
             const current = await getJson('/api/display');
-            album.innerHTML = albums.sort(byName).map((name) => `<option>${name}</option>`).join('');
+            album.innerHTML = '<option value="*">All albums</option>' + albums.sort(byName).map((name) => `<option>${name}</option>`).join('');
             album.value = current.album;
             if (album.selectedIndex < 0) album.selectedIndex = 0;
             await loadImages();
@@ -121,6 +121,30 @@
         async function loadImages() {
             const version = ++galleryVersion;
             const albumName = album.value;
+            if (albumName === '*') {
+                const { albums } = await getJson('/api/albums');
+                const entries = [];
+                for (const name of albums) {
+                    const response = await getJson(`/api/albums/${encodeURIComponent(name)}?limit=${GALLERY_LIMIT}`);
+                    for (const imageName of response.images) entries.push({ albumName: name, imageName });
+                }
+                if (version !== galleryVersion) return;
+                more.textContent = '';
+                gallery.replaceChildren(...entries.sort((left, right) => byName(left.imageName, right.imageName)).map(({ albumName, imageName }) => {
+                    const thumbnail = document.createElement('img');
+                    thumbnail.alt = imageName;
+                    thumbnail.title = `${albumName}/${imageName}`;
+                    thumbnail.onclick = () => display(albumName, imageName, thumbnail);
+                    return thumbnail;
+                }));
+                for (const thumbnail of gallery.children) {
+                    const albumName = thumbnail.title.slice(0, thumbnail.title.lastIndexOf('/'));
+                    const response = await request(`/api/albums/${encodeURIComponent(albumName)}/${encodeURIComponent(thumbnail.alt)}`);
+                    if (version !== galleryVersion) return;
+                    if (response.ok) thumbnail.src = URL.createObjectURL(await response.blob());
+                }
+                return;
+            }
             const { images, count } = await getJson(`/api/albums/${encodeURIComponent(albumName)}?limit=${GALLERY_LIMIT}`);
             if (version !== galleryVersion) return;
 
@@ -159,7 +183,10 @@
         playback.onchange = interval.onchange = () =>
             put('/api/settings', { playback: playback.value, interval: Number(interval.value) });
 
-        album.onchange = loadImages;
+        album.onchange = async () => {
+            if (album.value === '*') await put('/api/display', { album: '*' });
+            await loadImages();
+        };
 
         loadSettings();
         loadAlbums();

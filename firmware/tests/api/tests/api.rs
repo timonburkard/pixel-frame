@@ -164,6 +164,27 @@ fn album_without_image_shows_its_first_image() {
 }
 
 #[test]
+fn wildcard_album_plays_across_all_albums() {
+    let _device = device();
+    let response = put("/api/display", r#"{"album":"*"}"#);
+    assert_status(&response, 200);
+    assert_eq!(response.body, r#"{"status":"ok"}"#);
+    let (album, image) = displayed();
+    assert_eq!(album, "*");
+    assert!(albums().iter().any(|album| images(album).0.contains(&image)));
+}
+
+#[test]
+fn wildcard_album_rejects_an_image() {
+    let _device = device();
+    let (album, image) = displayed();
+    let before = (album, image);
+    let response = put("/api/display", r#"{"album":"*","image":"IMG_0001.PNG"}"#);
+    assert_status(&response, 400);
+    assert_eq!(displayed(), before);
+}
+
+#[test]
 fn missing_album_is_not_found_and_keeps_display() {
     let _device = device();
     let (album, images) = album_with_images();
