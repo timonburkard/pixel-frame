@@ -176,7 +176,7 @@ fn show_next_all_image(
             return None;
         }
         if first_tried.is_some_and(|(album_len, image_len): (usize, usize)| {
-            &first_tried_album[..album_len] == &shown_album[..album_len] && &first_tried_image[..image_len] == &shown_image[..image_len]
+            first_tried_album[..album_len] == shown_album[..album_len] && first_tried_image[..image_len] == shown_image[..image_len]
         }) {
             return None;
         }
